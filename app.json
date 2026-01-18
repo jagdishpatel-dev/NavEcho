@@ -1,4 +1,9 @@
 {
   "name": "NavEcho",
-  "displayName": "NavEcho"
+  "displayName": "NavEcho",
+  "extra": {
+    "eas": {
+      "projectId": "02d328eb-3e14-4db9-bdde-07ee4790c5a1"
+    }
+  }
 }
