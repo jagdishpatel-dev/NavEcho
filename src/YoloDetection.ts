@@ -14,7 +14,7 @@ export interface Detection {
 
 interface YoloDetectionInterface {
   initialize(): Promise<string>;
-  detectObjects(base64Image: string, width: number, height: number): Promise<Detection[]>;
+  detectObjects(base64Image: string): Promise<Detection[]>;
   release(): Promise<string>;
   addListener(eventName: string): void;
   removeListeners(count: number): void;

@@ -36,26 +36,47 @@ class YoloModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
     }
 
     @ReactMethod
-    fun detectObjects(base64Image: String, width: Int, height: Int, promise: Promise) {
+    fun detectObjects(base64Image: String, promise: Promise) {
         try {
             if (!isInitialized || detector == null) {
                 promise.reject("NOT_INITIALIZED", "YOLO detector not initialized")
                 return
             }
 
-            // Decode base64 image
-            val imageData = android.util.Base64.decode(base64Image, android.util.Base64.DEFAULT)
+            Log.d(TAG, "Decoding base64 image, length: ${base64Image.length}")
             
-            // Detect objects
-            val detections = detector?.detectObjects(imageData, width, height) ?: emptyList()
+            // Decode base64 JPEG image to bitmap
+            val imageBytes = android.util.Base64.decode(base64Image, android.util.Base64.DEFAULT)
+            Log.d(TAG, "Decoded ${imageBytes.size} bytes")
+            
+            val bitmap = android.graphics.BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+            
+            if (bitmap == null) {
+                Log.e(TAG, "Failed to decode bitmap from ${imageBytes.size} bytes")
+                promise.reject("DECODE_ERROR", "Failed to decode image from base64 (${imageBytes.size} bytes received)")
+                return
+            }
+            
+            Log.d(TAG, "Bitmap decoded: ${bitmap.width}x${bitmap.height}")
+            
+            // Detect objects using bitmap
+            val detections = detector?.detectObjects(bitmap) ?: emptyList()
+            
+            Log.d(TAG, "Detection complete: ${detections.size} objects found")
             
             // Convert to writable array
             val result = detector?.convertDetectionsToWritableArray(detections)
             
+            // Create a copy for event emission since arrays can only be consumed once
+            val eventResult = detector?.convertDetectionsToWritableArray(detections)
+            
             promise.resolve(result)
             
-            // Also emit event for real-time updates
-            sendEvent("ObjectsDetected", result)
+            // Emit event with the copy
+            sendEvent("ObjectsDetected", eventResult)
+            
+            // Clean up bitmap
+            bitmap.recycle()
             
         } catch (e: Exception) {
             Log.e(TAG, "Error detecting objects", e)

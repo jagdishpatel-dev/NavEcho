@@ -22,6 +22,7 @@ export default function App() {
   const [detectedObjects, setDetectedObjects] = useState<Detection[]>([]);
   const [isListening, setIsListening] = useState(false);
   const [voiceCommand, setVoiceCommand] = useState('');
+  const [detectionMode, setDetectionMode] = useState<'ARCore' | 'Camera2' | 'Unknown'>('Unknown');
   
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const depthListenerRef = useRef<any>(null);
@@ -85,6 +86,26 @@ export default function App() {
 
   const initializeVoice = async () => {
     try {
+      // Check if Voice is available
+      const available = await Voice.isAvailable();
+      if (!available) {
+        console.warn('Voice recognition not available on this device');
+        return;
+      }
+      
+      // Remove any existing listeners first
+      Voice.removeAllListeners();
+      
+      Voice.onSpeechStart = () => {
+        console.log('Speech started');
+        setIsListening(true);
+      };
+      
+      Voice.onSpeechEnd = () => {
+        console.log('Speech ended');
+        setIsListening(false);
+      };
+      
       Voice.onSpeechResults = (e) => {
         if (e.value && e.value.length > 0) {
           const command = e.value[0].toLowerCase();
@@ -92,10 +113,16 @@ export default function App() {
           handleVoiceCommand(command);
         }
       };
+      
       Voice.onSpeechError = (e) => {
         console.error('Speech error:', e);
-        Alert.alert('Voice Error', 'Speech recognition error. Please try again.');
+        setIsListening(false);
+        // Don't show alert for every error, just log it
+        if (e.error?.message && !e.error.message.includes('No speech')) {
+          console.warn('Speech recognition issue:', e.error.message);
+        }
       };
+      
       console.log('Voice initialized successfully');
     } catch (error) {
       console.error('Voice initialization error:', error);
@@ -255,50 +282,71 @@ export default function App() {
 
   const startVoiceListening = async () => {
     try {
+      // Check if Voice module is available
+      if (!Voice) {
+        Alert.alert('Voice Error', 'Voice recognition module not available');
+        return;
+      }
+      
       // Check if permission was granted
       if (Platform.OS === 'android') {
         const hasPermission = await PermissionsAndroid.check(
           PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
         );
         if (!hasPermission) {
-          Alert.alert(
-            'Microphone Permission Required',
-            'Please grant microphone permission in Settings to use voice commands.',
-            [
-              { text: 'Cancel', style: 'cancel' },
-              {
-                text: 'Settings',
-                onPress: () => {
-                  // Request again which will prompt user to go to settings if previously denied
-                  PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.RECORD_AUDIO);
-                }
-              }
-            ]
+          const result = await PermissionsAndroid.request(
+            PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
           );
-          return;
+          if (result !== PermissionsAndroid.RESULTS.GRANTED) {
+            Alert.alert(
+              'Permission Required',
+              'Microphone permission is required for voice commands. Please enable it in Settings.',
+              [{ text: 'OK' }]
+            );
+            return;
+          }
         }
       }
       
-      // Stop any existing session first
-      try {
-        await Voice.stop();
-      } catch (e) {
-        // Ignore stop errors
+      // Check if voice recognition is available
+      const available = await Voice.isAvailable();
+      if (!available) {
+        Alert.alert(
+          'Not Available',
+          'Voice recognition is not available on this device. You can still use the app without voice commands.',
+          [{ text: 'OK' }]
+        );
+        return;
       }
       
+      // Destroy any existing session
+      try {
+        await Voice.destroy();
+      } catch (e) {
+        // Ignore
+      }
+      
+      // Reinitialize
+      await initializeVoice();
+      
+      // Start listening
       await Voice.start('en-US');
       setIsListening(true);
       console.log('Voice listening started');
     } catch (e: any) {
       console.error('Voice start error:', e);
-      Alert.alert('Voice Error', `Could not start voice recognition: ${e.message || 'Unknown error'}`);
       setIsListening(false);
+      Alert.alert(
+        'Voice Error',
+        'Could not start voice recognition. Make sure you have Google app or voice services installed.',
+        [{ text: 'OK' }]
+      );
     }
   };
 
   const stopVoiceListening = async () => {
     try {
-      if (isListening) {
+      if (Voice && isListening) {
         await Voice.stop();
         setIsListening(false);
         console.log('Voice listening stopped');
@@ -322,6 +370,13 @@ export default function App() {
 
       setStatus(result);
       setIsActive(true);
+      
+      // Detect which mode is active
+      if (result.toLowerCase().includes('approx') || result.toLowerCase().includes('camera')) {
+        setDetectionMode('Camera2');
+      } else if (result.toLowerCase().includes('arcore') || result.toLowerCase().includes('depth')) {
+        setDetectionMode('ARCore');
+      }
 
       // Start continuous voice listening automatically
       await startVoiceListening();
@@ -478,6 +533,11 @@ export default function App() {
       <View style={styles.statusCard}>
         <Text style={styles.statusLabel}>Status:</Text>
         <Text style={styles.statusText}>{status}</Text>
+        {detectionMode !== 'Unknown' && (
+          <Text style={styles.modeIndicator}>
+            {detectionMode === 'ARCore' ? '📱 ARCore Mode' : '📷 Camera Fallback'}
+          </Text>
+        )}
         {isListening && (
           <Text style={styles.listeningIndicator}>🎤 Listening...</Text>
         )}
@@ -571,6 +631,12 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: 'bold',
     marginTop: 8,
+  },
+  modeIndicator: {
+    color: '#ffa500',
+    fontSize: 12,
+    marginTop: 5,
+    fontStyle: 'italic',
   },
   button: {
     backgroundColor: '#ff3b30',

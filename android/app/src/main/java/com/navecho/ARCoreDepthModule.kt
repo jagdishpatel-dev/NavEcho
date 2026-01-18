@@ -116,8 +116,8 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
             backgroundThread = HandlerThread("CameraApproxThread").also { it.start() }
             backgroundHandler = Handler(backgroundThread!!.looper)
 
-            // Prepare an ImageReader to receive frames (no preview surface needed)
-            imageReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
+            // Prepare an ImageReader to receive JPEG frames directly
+            imageReader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2)
             
             // Set up image available listener to capture frames
             imageReader?.setOnImageAvailableListener({ reader ->
@@ -422,7 +422,7 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
         }
 
         try {
-            // Handle approximation mode (Camera2)
+            // Handle approximation mode (Camera2 with JPEG)
             if (approxMode) {
                 val image = lastCameraImage
                 if (image == null) {
@@ -430,17 +430,34 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
                     return
                 }
                 
+                Log.d("ARCoreDepth", "Getting Camera2 JPEG frame: ${image.width}x${image.height}, format=${image.format}")
+                
                 try {
-                    val imageBytes = yuv420ToJpeg(image)
-                    if (imageBytes != null) {
-                        val base64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
+                    // ImageFormat.JPEG = 256, already compressed
+                    if (image.format == ImageFormat.JPEG) {
+                        val buffer = image.planes[0].buffer
+                        buffer.rewind()
+                        val bytes = ByteArray(buffer.remaining())
+                        buffer.get(bytes)
+                        
+                        Log.d("ARCoreDepth", "Got JPEG: ${bytes.size} bytes")
+                        val base64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                        Log.d("ARCoreDepth", "Base64 encoded: ${base64.length} chars")
                         promise.resolve(base64)
                     } else {
-                        promise.reject("CONVERSION_ERROR", "Failed to convert camera image")
+                        // Fallback to YUV conversion if needed
+                        val imageBytes = yuv420ToJpegSafe(image)
+                        if (imageBytes != null) {
+                            Log.d("ARCoreDepth", "Converted to JPEG: ${imageBytes.size} bytes")
+                            val base64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
+                            promise.resolve(base64)
+                        } else {
+                            promise.reject("CONVERSION_ERROR", "Failed to convert camera image")
+                        }
                     }
                 } catch (e: Exception) {
-                    Log.e("ARCoreDepth", "Camera2 frame conversion error", e)
-                    promise.reject("ERROR", e.message)
+                    Log.e("ARCoreDepth", "Camera2 frame error", e)
+                    promise.reject("ERROR", "Camera2 failed: ${e.message}")
                 }
                 return
             }
@@ -455,29 +472,118 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
             val frame = s.update()
             try {
                 val cameraImage = frame.acquireCameraImage()
+                Log.d("ARCoreDepth", "Converting ARCore frame: ${cameraImage.width}x${cameraImage.height}, format=${cameraImage.format}")
                 
                 // Convert YUV image to JPEG/Base64
                 val imageBytes = yuv420ToJpeg(cameraImage)
                 cameraImage.close()
                 
                 if (imageBytes != null) {
+                    Log.d("ARCoreDepth", "Converted to JPEG: ${imageBytes.size} bytes")
                     val base64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
+                    Log.d("ARCoreDepth", "Base64 encoded: ${base64.length} chars")
                     promise.resolve(base64)
                 } else {
-                    promise.reject("CONVERSION_ERROR", "Failed to convert camera image")
+                    Log.e("ARCoreDepth", "yuv420ToJpeg returned null for ARCore image")
+                    promise.reject("CONVERSION_ERROR", "Failed to convert ARCore camera image - yuv420ToJpeg returned null")
                 }
             } catch (e: NotYetAvailableException) {
                 promise.reject("NOT_AVAILABLE", "Camera frame not yet available. Please wait.")
             }
         } catch (e: Exception) {
             Log.e("ARCoreDepth", "getCameraFrame error", e)
-            promise.reject("ERROR", e.message)
+            promise.reject("ERROR", "ARCore getCameraFrame failed: ${e.message}")
+        }
+    }
+
+    private fun yuv420ToJpegSafe(image: Image): ByteArray? {
+        return try {
+            yuv420ToJpeg(image)
+        } catch (e: Exception) {
+            Log.e("ARCoreDepth", "YUV conversion failed, trying alternative method", e)
+            try {
+                yuv420ToJpegAlternative(image)
+            } catch (e2: Exception) {
+                Log.e("ARCoreDepth", "Alternative conversion also failed", e2)
+                null
+            }
+        }
+    }
+
+    private fun yuv420ToJpegAlternative(image: Image): ByteArray? {
+        try {
+            Log.d("ARCoreDepth", "Using alternative YUV conversion")
+            
+            val width = image.width
+            val height = image.height
+            val planes = image.planes
+            
+            // Create NV21 array
+            val nv21Size = width * height * 3 / 2
+            val nv21 = ByteArray(nv21Size)
+            
+            // Copy Y plane safely
+            val yPlane = planes[0]
+            val yBuffer = yPlane.buffer.duplicate()
+            yBuffer.rewind()
+            val yRowStride = yPlane.rowStride
+            val yPixelStride = yPlane.pixelStride
+            
+            var pos = 0
+            for (row in 0 until height) {
+                for (col in 0 until width) {
+                    val index = row * yRowStride + col * yPixelStride
+                    if (index < yBuffer.limit() && pos < nv21.size) {
+                        nv21[pos++] = yBuffer.get(index)
+                    }
+                }
+            }
+            
+            // Copy UV planes safely
+            val uPlane = planes[1]
+            val vPlane = planes[2]
+            val uBuffer = uPlane.buffer.duplicate()
+            val vBuffer = vPlane.buffer.duplicate()
+            uBuffer.rewind()
+            vBuffer.rewind()
+            
+            val uvRowStride = uPlane.rowStride
+            val uvPixelStride = uPlane.pixelStride
+            val uvWidth = width / 2
+            val uvHeight = height / 2
+            
+            for (row in 0 until uvHeight) {
+                for (col in 0 until uvWidth) {
+                    val uvIndex = row * uvRowStride + col * uvPixelStride
+                    if (uvIndex < vBuffer.limit() && uvIndex < uBuffer.limit() && pos + 1 < nv21.size) {
+                        nv21[pos++] = vBuffer.get(uvIndex)
+                        nv21[pos++] = uBuffer.get(uvIndex)
+                    }
+                }
+            }
+            
+            // Convert to JPEG
+            val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
+            val outputStream = ByteArrayOutputStream()
+            yuvImage.compressToJpeg(Rect(0, 0, width, height), 85, outputStream)
+            
+            return outputStream.toByteArray()
+        } catch (e: Exception) {
+            Log.e("ARCoreDepth", "Alternative YUV conversion error", e)
+            return null
         }
     }
 
     private fun yuv420ToJpeg(image: Image): ByteArray? {
         try {
+            Log.d("ARCoreDepth", "Converting YUV420 to JPEG: ${image.width}x${image.height}, format=${image.format}")
+            
             val planes = image.planes
+            if (planes.size < 3) {
+                Log.e("ARCoreDepth", "Invalid plane count: ${planes.size}")
+                return null
+            }
+            
             val yPlane = planes[0]
             val uPlane = planes[1]
             val vPlane = planes[2]
@@ -486,32 +592,70 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
             val uBuffer: ByteBuffer = uPlane.buffer
             val vBuffer: ByteBuffer = vPlane.buffer
             
+            // Reset buffer positions
+            yBuffer.rewind()
+            uBuffer.rewind()
+            vBuffer.rewind()
+            
             val ySize = yBuffer.remaining()
             val uSize = uBuffer.remaining()
             val vSize = vBuffer.remaining()
             
-            val nv21 = ByteArray(ySize + uSize + vSize)
+            Log.d("ARCoreDepth", "Buffer sizes - Y: $ySize, U: $uSize, V: $vSize")
             
-            // Copy Y
+            val nv21 = ByteArray(ySize + (image.width * image.height / 2))
+            
+            // Copy Y plane
             yBuffer.get(nv21, 0, ySize)
             
             // Convert UV to NV21 format (VU interleaved)
             val uvPixelStride: Int = uPlane.pixelStride
+            val uvRowStride: Int = uPlane.rowStride
+            
+            Log.d("ARCoreDepth", "UV pixel stride: $uvPixelStride, row stride: $uvRowStride")
+            
             if (uvPixelStride == 1) {
-                // Already interleaved, but need to swap U and V
-                vBuffer.get(nv21, ySize, vSize)
-                uBuffer.get(nv21, ySize + vSize, uSize)
+                // Already tightly packed - copy directly but swap U and V
+                val uvStart = ySize
+                val uvLen = image.width * image.height / 4
+                
+                // Interleave V and U
+                for (i in 0 until uvLen) {
+                    nv21[uvStart + i * 2] = vBuffer.get(i)
+                    nv21[uvStart + i * 2 + 1] = uBuffer.get(i)
+                }
+            } else if (uvPixelStride == 2) {
+                // Semi-planar format - already interleaved, just need to copy
+                val uvStart = ySize
+                var pos = uvStart
+                
+                for (row in 0 until image.height / 2) {
+                    for (col in 0 until image.width / 2) {
+                        val uvIndex = row * uvRowStride + col * uvPixelStride
+                        if (pos + 1 < nv21.size && uvIndex < vSize && uvIndex < uSize) {
+                            nv21[pos++] = vBuffer.get(uvIndex)
+                            nv21[pos++] = uBuffer.get(uvIndex)
+                        }
+                    }
+                }
             } else {
-                // Need to interleave
-                var pos = ySize
-                val uvSize = Math.min(uSize, vSize)
-                var i = 0
-                while (i < uvSize && pos + 1 < nv21.size) {
-                    nv21[pos++] = vBuffer.get(i)
-                    nv21[pos++] = uBuffer.get(i)
-                    i += uvPixelStride
+                Log.w("ARCoreDepth", "Unusual UV pixel stride: $uvPixelStride, attempting conversion")
+                // General case - sample based on stride
+                val uvStart = ySize
+                var pos = uvStart
+                
+                for (row in 0 until image.height / 2) {
+                    for (col in 0 until image.width / 2) {
+                        val uvIndex = row * uvRowStride + col * uvPixelStride
+                        if (pos + 1 < nv21.size && uvIndex < vSize && uvIndex < uSize) {
+                            nv21[pos++] = vBuffer.get(uvIndex)
+                            nv21[pos++] = uBuffer.get(uvIndex)
+                        }
+                    }
                 }
             }
+            
+            Log.d("ARCoreDepth", "NV21 array created: ${nv21.size} bytes")
             
             // Convert NV21 to JPEG
             val yuvImage = YuvImage(
@@ -523,15 +667,24 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
             )
             
             val outputStream = ByteArrayOutputStream()
-            yuvImage.compressToJpeg(
+            val compressed = yuvImage.compressToJpeg(
                 Rect(0, 0, image.width, image.height),
-                80, // JPEG quality
+                85, // JPEG quality
                 outputStream
             )
             
-            return outputStream.toByteArray()
+            if (!compressed) {
+                Log.e("ARCoreDepth", "JPEG compression failed")
+                return null
+            }
+            
+            val result = outputStream.toByteArray()
+            Log.d("ARCoreDepth", "JPEG created: ${result.size} bytes")
+            return result
+            
         } catch (e: Exception) {
             Log.e("ARCoreDepth", "YUV to JPEG conversion error", e)
+            e.printStackTrace()
             return null
         }
     }

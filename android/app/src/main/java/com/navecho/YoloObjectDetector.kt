@@ -78,6 +78,20 @@ class YoloObjectDetector(private val context: ReactApplicationContext) {
 
         return try {
             val bitmap = BitmapFactory.decodeByteArray(imageData, 0, imageData.size) ?: return emptyList()
+            detectObjects(bitmap)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error during object detection", e)
+            emptyList()
+        }
+    }
+
+    fun detectObjects(bitmap: Bitmap): List<Detection> {
+        if (interpreter == null) {
+            Log.e(TAG, "Interpreter not initialized")
+            return emptyList()
+        }
+
+        return try {
             val tensorImage = preprocessImage(bitmap)
             
             val outputShape = interpreter!!.getOutputTensor(0).shape()
