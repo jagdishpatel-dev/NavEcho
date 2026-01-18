@@ -118,6 +118,10 @@ dependencies {
         exclude group: 'com.android.support'
     }
 
+    // Google ML Kit Vision
+    implementation 'com.google.mlkit:object-detection:16.0.0'
+    implementation 'com.google.mlkit:vision-common:17.3.0'
+
     // Force AndroidX versions to avoid conflicts
     implementation 'androidx.core:core:1.13.1'
     implementation 'androidx.appcompat:appcompat:1.6.1'

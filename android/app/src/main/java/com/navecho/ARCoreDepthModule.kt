@@ -48,6 +48,7 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
     private var depthHandler: Handler? = null
     private var lastDepthMeters: Double = -1.0
     private var lastCameraImage: Image? = null
+    private var lastJpegBytes: ByteArray? = null  // Store JPEG bytes directly
     private val depthSampleIntervalMs = 50L
     private var lastEmitMs: Long = 0
     private val minEmitIntervalMs = 50L
@@ -122,14 +123,24 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
             // Set up image available listener to capture frames
             imageReader?.setOnImageAvailableListener({ reader ->
                 try {
-                    // Close previous image if exists
-                    lastCameraImage?.close()
-                    lastCameraImage = null
-                    
-                    // Acquire latest image
                     val image = reader.acquireLatestImage()
                     if (image != null) {
-                        lastCameraImage = image
+                        try {
+                            // Extract JPEG bytes immediately while image is valid
+                            if (image.format == ImageFormat.JPEG) {
+                                val buffer = image.planes[0].buffer
+                                buffer.rewind()
+                                val bytes = ByteArray(buffer.remaining())
+                                buffer.get(bytes)
+                                
+                                // Rotate image 90 degrees for correct orientation
+                                val rotatedBytes = rotateJpeg(bytes, 90)
+                                lastJpegBytes = rotatedBytes
+                                Log.d("ARCoreDepth", "Captured and rotated JPEG: ${rotatedBytes.size} bytes")
+                            }
+                        } finally {
+                            image.close()  // Close immediately after reading
+                        }
                     }
                 } catch (e: Exception) {
                     Log.e("ARCoreDepth", "Image available error", e)
@@ -424,37 +435,18 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
         try {
             // Handle approximation mode (Camera2 with JPEG)
             if (approxMode) {
-                val image = lastCameraImage
-                if (image == null) {
+                val jpegBytes = lastJpegBytes
+                if (jpegBytes == null) {
                     promise.reject("NO_FRAME", "Camera frame not yet available. Please wait a moment.")
                     return
                 }
                 
-                Log.d("ARCoreDepth", "Getting Camera2 JPEG frame: ${image.width}x${image.height}, format=${image.format}")
+                Log.d("ARCoreDepth", "Using cached JPEG: ${jpegBytes.size} bytes")
                 
                 try {
-                    // ImageFormat.JPEG = 256, already compressed
-                    if (image.format == ImageFormat.JPEG) {
-                        val buffer = image.planes[0].buffer
-                        buffer.rewind()
-                        val bytes = ByteArray(buffer.remaining())
-                        buffer.get(bytes)
-                        
-                        Log.d("ARCoreDepth", "Got JPEG: ${bytes.size} bytes")
-                        val base64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-                        Log.d("ARCoreDepth", "Base64 encoded: ${base64.length} chars")
-                        promise.resolve(base64)
-                    } else {
-                        // Fallback to YUV conversion if needed
-                        val imageBytes = yuv420ToJpegSafe(image)
-                        if (imageBytes != null) {
-                            Log.d("ARCoreDepth", "Converted to JPEG: ${imageBytes.size} bytes")
-                            val base64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
-                            promise.resolve(base64)
-                        } else {
-                            promise.reject("CONVERSION_ERROR", "Failed to convert camera image")
-                        }
-                    }
+                    val base64 = android.util.Base64.encodeToString(jpegBytes, android.util.Base64.NO_WRAP)
+                    Log.d("ARCoreDepth", "Base64 encoded: ${base64.length} chars")
+                    promise.resolve(base64)
                 } catch (e: Exception) {
                     Log.e("ARCoreDepth", "Camera2 frame error", e)
                     promise.reject("ERROR", "Camera2 failed: ${e.message}")
@@ -669,7 +661,7 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
             val outputStream = ByteArrayOutputStream()
             val compressed = yuvImage.compressToJpeg(
                 Rect(0, 0, image.width, image.height),
-                85, // JPEG quality
+                90, // Simple quality
                 outputStream
             )
             
@@ -686,6 +678,37 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
             Log.e("ARCoreDepth", "YUV to JPEG conversion error", e)
             e.printStackTrace()
             return null
+        }
+    }
+
+    private fun rotateJpeg(jpegData: ByteArray, degrees: Int): ByteArray {
+        return try {
+            // Decode JPEG to Bitmap
+            val bitmap = BitmapFactory.decodeByteArray(jpegData, 0, jpegData.size)
+            
+            // Create rotation matrix
+            val matrix = android.graphics.Matrix()
+            matrix.postRotate(degrees.toFloat())
+            
+            // Rotate bitmap
+            val rotatedBitmap = Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
+            )
+            
+            // Encode back to JPEG
+            val outputStream = ByteArrayOutputStream()
+            rotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 90, outputStream)
+            val rotatedBytes = outputStream.toByteArray()
+            
+            // Clean up
+            bitmap.recycle()
+            rotatedBitmap.recycle()
+            
+            Log.d("ARCoreDepth", "Rotated image ${degrees}°: ${bitmap.width}x${bitmap.height} -> ${rotatedBitmap.width}x${rotatedBitmap.height}")
+            rotatedBytes
+        } catch (e: Exception) {
+            Log.e("ARCoreDepth", "Failed to rotate image", e)
+            jpegData // Return original on error
         }
     }
 
