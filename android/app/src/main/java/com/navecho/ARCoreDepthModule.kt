@@ -1,6 +1,10 @@
 package com.navecho
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.YuvImage
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -8,6 +12,7 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
+import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
@@ -21,6 +26,8 @@ import com.facebook.react.bridge.Arguments
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.google.ar.core.*
 import com.google.ar.core.exceptions.*
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 
 class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
@@ -40,6 +47,7 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
     private var depthThread: HandlerThread? = null
     private var depthHandler: Handler? = null
     private var lastDepthMeters: Double = -1.0
+    private var lastCameraImage: Image? = null
     private val depthSampleIntervalMs = 50L
     private var lastEmitMs: Long = 0
     private val minEmitIntervalMs = 50L
@@ -110,6 +118,23 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
 
             // Prepare an ImageReader to receive frames (no preview surface needed)
             imageReader = ImageReader.newInstance(640, 480, ImageFormat.YUV_420_888, 2)
+            
+            // Set up image available listener to capture frames
+            imageReader?.setOnImageAvailableListener({ reader ->
+                try {
+                    // Close previous image if exists
+                    lastCameraImage?.close()
+                    lastCameraImage = null
+                    
+                    // Acquire latest image
+                    val image = reader.acquireLatestImage()
+                    if (image != null) {
+                        lastCameraImage = image
+                    }
+                } catch (e: Exception) {
+                    Log.e("ARCoreDepth", "Image available error", e)
+                }
+            }, backgroundHandler)
 
             val stateCallback = object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
@@ -231,6 +256,8 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
 
     private fun stopApproximationCamera() {
         try {
+            lastCameraImage?.close()
+            lastCameraImage = null
             captureSession?.close()
             captureSession = null
             cameraDevice?.close()
@@ -385,6 +412,128 @@ class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBas
 
         // Return cached value instantly for low-latency reads
         promise.resolve(lastDepthMeters)
+    }
+
+    @ReactMethod
+    fun getCameraFrame(promise: Promise) {
+        if (!isRunning) {
+            promise.reject("NOT_RUNNING", "AR session not running")
+            return
+        }
+
+        try {
+            // Handle approximation mode (Camera2)
+            if (approxMode) {
+                val image = lastCameraImage
+                if (image == null) {
+                    promise.reject("NO_FRAME", "Camera frame not yet available. Please wait a moment.")
+                    return
+                }
+                
+                try {
+                    val imageBytes = yuv420ToJpeg(image)
+                    if (imageBytes != null) {
+                        val base64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
+                        promise.resolve(base64)
+                    } else {
+                        promise.reject("CONVERSION_ERROR", "Failed to convert camera image")
+                    }
+                } catch (e: Exception) {
+                    Log.e("ARCoreDepth", "Camera2 frame conversion error", e)
+                    promise.reject("ERROR", e.message)
+                }
+                return
+            }
+            
+            // Handle ARCore mode
+            val s = session
+            if (s == null) {
+                promise.reject("NO_SESSION", "AR session not available")
+                return
+            }
+
+            val frame = s.update()
+            try {
+                val cameraImage = frame.acquireCameraImage()
+                
+                // Convert YUV image to JPEG/Base64
+                val imageBytes = yuv420ToJpeg(cameraImage)
+                cameraImage.close()
+                
+                if (imageBytes != null) {
+                    val base64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
+                    promise.resolve(base64)
+                } else {
+                    promise.reject("CONVERSION_ERROR", "Failed to convert camera image")
+                }
+            } catch (e: NotYetAvailableException) {
+                promise.reject("NOT_AVAILABLE", "Camera frame not yet available. Please wait.")
+            }
+        } catch (e: Exception) {
+            Log.e("ARCoreDepth", "getCameraFrame error", e)
+            promise.reject("ERROR", e.message)
+        }
+    }
+
+    private fun yuv420ToJpeg(image: Image): ByteArray? {
+        try {
+            val planes = image.planes
+            val yPlane = planes[0]
+            val uPlane = planes[1]
+            val vPlane = planes[2]
+            
+            val yBuffer: ByteBuffer = yPlane.buffer
+            val uBuffer: ByteBuffer = uPlane.buffer
+            val vBuffer: ByteBuffer = vPlane.buffer
+            
+            val ySize = yBuffer.remaining()
+            val uSize = uBuffer.remaining()
+            val vSize = vBuffer.remaining()
+            
+            val nv21 = ByteArray(ySize + uSize + vSize)
+            
+            // Copy Y
+            yBuffer.get(nv21, 0, ySize)
+            
+            // Convert UV to NV21 format (VU interleaved)
+            val uvPixelStride: Int = uPlane.pixelStride
+            if (uvPixelStride == 1) {
+                // Already interleaved, but need to swap U and V
+                vBuffer.get(nv21, ySize, vSize)
+                uBuffer.get(nv21, ySize + vSize, uSize)
+            } else {
+                // Need to interleave
+                var pos = ySize
+                val uvSize = Math.min(uSize, vSize)
+                var i = 0
+                while (i < uvSize && pos + 1 < nv21.size) {
+                    nv21[pos++] = vBuffer.get(i)
+                    nv21[pos++] = uBuffer.get(i)
+                    i += uvPixelStride
+                }
+            }
+            
+            // Convert NV21 to JPEG
+            val yuvImage = YuvImage(
+                nv21,
+                ImageFormat.NV21,
+                image.width,
+                image.height,
+                null
+            )
+            
+            val outputStream = ByteArrayOutputStream()
+            yuvImage.compressToJpeg(
+                Rect(0, 0, image.width, image.height),
+                80, // JPEG quality
+                outputStream
+            )
+            
+            return outputStream.toByteArray()
+        } catch (e: Exception) {
+            Log.e("ARCoreDepth", "YUV to JPEG conversion error", e)
+            return null
+        }
     }
 
     private fun emitDepth(distanceMeters: Double, nearestMeters: Double, mode: String) {
