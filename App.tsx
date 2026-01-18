@@ -15,7 +15,9 @@ export default function App() {
   const [isActive, setIsActive] = useState(false);
   const [distance, setDistance] = useState(-1);
   const [status, setStatus] = useState('Ready');
-  const pollIntervalRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollIntervalRef = React.useRef<ReturnType<typeof setInterval> | null>(
+    null,
+  );
   const depthListenerRef = React.useRef<any>(null);
   const lastVibrateRef = React.useRef<number>(0);
 
@@ -44,7 +46,7 @@ export default function App() {
           title: 'NavEcho Camera Permission',
           message: 'NavEcho needs camera for AR distance detection',
           buttonPositive: 'OK',
-        }
+        },
       );
       if (granted !== PermissionsAndroid.RESULTS.GRANTED) {
         Alert.alert('Error', 'Camera permission required');
@@ -57,17 +59,17 @@ export default function App() {
   const startAR = async () => {
     try {
       console.log('Starting ARCore session...');
-      
+
       if (!ARCoreDepth) {
         throw new Error('ARCoreDepth module not available');
       }
 
       const result = await ARCoreDepth.startSession();
       console.log('ARCore session started:', result);
-      
+
       setStatus(result);
       setIsActive(true);
-      
+
       // Immediate first read for snappier UX
       try {
         const first = await ARCoreDepth.getCurrentDepth();
@@ -81,32 +83,46 @@ export default function App() {
       if (pollIntervalRef.current) {
         clearInterval(pollIntervalRef.current);
       }
-      
+
       // Subscribe to native push events for immediate updates
       if (!depthListenerRef.current) {
-        depthListenerRef.current = DeviceEventEmitter.addListener('DepthUpdate', (event: any) => {
-          const dist = typeof event?.nearestMeters === 'number'
-            ? event.nearestMeters
-            : (typeof event?.distanceMeters === 'number' ? event.distanceMeters : -1);
-          const mode = event?.mode || 'Unknown';
-          const isNear = !!event?.near;
-          const isUrgent = !!event?.urgent;
-          setStatus(mode === 'ARCore' ? 'ARCore ready' : mode === 'Approx' ? 'Camera approx' : result);
-          setDistance(dist);
+        depthListenerRef.current = DeviceEventEmitter.addListener(
+          'DepthUpdate',
+          (event: any) => {
+            let dist = -1;
+            if (typeof event?.nearestMeters === 'number') {
+              dist = event.nearestMeters;
+            } else if (typeof event?.distanceMeters === 'number') {
+              dist = event.distanceMeters;
+            }
 
-          const now = Date.now();
-          if (isUrgent && now - lastVibrateRef.current > 400) {
-            Vibration.vibrate(400);
-            lastVibrateRef.current = now;
-          } else if (isNear && now - lastVibrateRef.current > 250) {
-            Vibration.vibrate(200);
-            lastVibrateRef.current = now;
-          }
-        });
+            const mode = event?.mode || 'Unknown';
+            const isNear = !!event?.near;
+            const isUrgent = !!event?.urgent;
+
+            let nextStatus: string = result;
+            if (mode === 'ARCore') {
+              nextStatus = 'ARCore ready';
+            } else if (mode === 'Approx') {
+              nextStatus = 'Camera approx';
+            }
+            setStatus(nextStatus);
+            setDistance(dist);
+
+            const now = Date.now();
+            if (isUrgent && now - lastVibrateRef.current > 400) {
+              Vibration.vibrate(400);
+              lastVibrateRef.current = now;
+            } else if (isNear && now - lastVibrateRef.current > 250) {
+              Vibration.vibrate(200);
+              lastVibrateRef.current = now;
+            }
+          },
+        );
       }
-      
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Failed to start ARCore';
+      const errorMessage =
+        error instanceof Error ? error.message : 'Failed to start ARCore';
       console.error('Start AR error:', error);
       Alert.alert('Error', errorMessage || 'Failed to start ARCore');
       setStatus('Error: ' + errorMessage);
@@ -116,7 +132,7 @@ export default function App() {
   const stopAR = async () => {
     try {
       console.log('Stopping ARCore session...');
-      
+
       // Clear polling interval
       if (pollIntervalRef.current) {
         clearInterval(pollIntervalRef.current);
@@ -127,7 +143,7 @@ export default function App() {
         depthListenerRef.current.remove();
         depthListenerRef.current = null;
       }
-      
+
       await ARCoreDepth.stopSession();
       setIsActive(false);
       setDistance(-1);
@@ -138,8 +154,6 @@ export default function App() {
     }
   };
 
-
-
   return (
     <View style={styles.container}>
       <Text style={styles.title}>NavEcho AR Navigation</Text>
@@ -148,6 +162,15 @@ export default function App() {
         <Text style={styles.statusLabel}>Status:</Text>
         <Text style={styles.statusText}>{status}</Text>
       </View>
+
+      <TouchableOpacity
+        style={[styles.button, isActive && styles.buttonStop]}
+        onPress={isActive ? stopAR : startAR}
+      >
+        <Text style={styles.buttonText}>
+          {isActive ? 'Stop Navigation' : 'Start AR Navigation'}
+        </Text>
+      </TouchableOpacity>
 
       <View style={styles.distanceCard}>
         <Text style={styles.distanceLabel}>Distance Ahead</Text>
@@ -158,14 +181,6 @@ export default function App() {
           <Text style={styles.warning}>⚠️ OBSTACLE DETECTED</Text>
         )}
       </View>
-
-      <TouchableOpacity
-        style={[styles.button, isActive && styles.buttonStop]}
-        onPress={isActive ? stopAR : startAR}>
-        <Text style={styles.buttonText}>
-          {isActive ? 'Stop Navigation' : 'Start AR Navigation'}
-        </Text>
-      </TouchableOpacity>
 
       <Text style={styles.instructions}>
         {isActive
@@ -206,43 +221,46 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     marginTop: 5,
   },
+  button: {
+    backgroundColor: '#ff3b30',
+    width: 200,
+    height: 200,
+    borderRadius: 100,
+    alignItems: 'center',
+    justifyContent: 'center',
+    alignSelf: 'center',
+    marginVertical: 30,
+  },
+  buttonStop: {
+    backgroundColor: '#c9403a',
+  },
+  buttonText: {
+    color: '#fff',
+    fontSize: 22,
+    fontWeight: 'bold',
+  },
   distanceCard: {
     backgroundColor: '#0f3460',
-    padding: 30,
-    borderRadius: 15,
+    padding: 16,
+    borderRadius: 12,
     alignItems: 'center',
-    marginBottom: 30,
+    marginBottom: 20,
   },
   distanceLabel: {
     color: '#aaa',
-    fontSize: 16,
-    marginBottom: 10,
+    fontSize: 14,
+    marginBottom: 8,
   },
   distanceValue: {
     color: '#16c79a',
-    fontSize: 64,
+    fontSize: 40,
     fontWeight: 'bold',
   },
   warning: {
     color: '#ff6b6b',
-    fontSize: 18,
+    fontSize: 16,
     fontWeight: 'bold',
-    marginTop: 15,
-  },
-  button: {
-    backgroundColor: '#16c79a',
-    padding: 20,
-    borderRadius: 10,
-    alignItems: 'center',
-    marginBottom: 20,
-  },
-  buttonStop: {
-    backgroundColor: '#ff6b6b',
-  },
-  buttonText: {
-    color: '#fff',
-    fontSize: 18,
-    fontWeight: 'bold',
+    marginTop: 12,
   },
   instructions: {
     color: '#888',
