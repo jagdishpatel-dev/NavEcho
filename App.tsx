@@ -109,13 +109,25 @@ export default function App() {
             setStatus(nextStatus);
             setDistance(dist);
 
+            // Vibrate when distance is below 2.5 meters
             const now = Date.now();
-            if (isUrgent && now - lastVibrateRef.current > 400) {
-              Vibration.vibrate(400);
-              lastVibrateRef.current = now;
-            } else if (isNear && now - lastVibrateRef.current > 250) {
-              Vibration.vibrate(200);
-              lastVibrateRef.current = now;
+            if (dist > 0 && dist < 2.5) {
+              // Throttle vibration to avoid constant vibration (every 500ms max)
+              if (now - lastVibrateRef.current > 500) {
+                // Intense vibration pattern: [vibrate, pause, vibrate, pause, ...]
+                // Closer distance = more intense vibration
+                if (dist < 1.0) {
+                  // Very close: rapid pattern
+                  Vibration.vibrate([0, 200, 100, 200, 100, 200]);
+                } else if (dist < 1.5) {
+                  // Close: medium pattern
+                  Vibration.vibrate([0, 300, 150, 300]);
+                } else {
+                  // Warning zone (1.5 - 2.5m): single long vibration
+                  Vibration.vibrate(400);
+                }
+                lastVibrateRef.current = now;
+              }
             }
           },
         );
@@ -167,9 +179,7 @@ export default function App() {
         style={[styles.button, isActive && styles.buttonStop]}
         onPress={isActive ? stopAR : startAR}
       >
-        <Text style={styles.buttonText}>
-          {isActive ? 'Stop Navigation' : 'Start AR Navigation'}
-        </Text>
+        <Text style={styles.buttonText}>{isActive ? 'Stop' : 'Start'}</Text>
       </TouchableOpacity>
 
       <View style={styles.distanceCard}>
@@ -177,7 +187,7 @@ export default function App() {
         <Text style={styles.distanceValue}>
           {distance > 0 ? `${distance.toFixed(2)}m` : '--'}
         </Text>
-        {distance > 0 && distance < 2 && (
+        {distance > 0 && distance < 2.5 && (
           <Text style={styles.warning}>⚠️ OBSTACLE DETECTED</Text>
         )}
       </View>
