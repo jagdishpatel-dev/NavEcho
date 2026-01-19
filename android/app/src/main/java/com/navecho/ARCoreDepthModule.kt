@@ -1,102 +1,168 @@
-package com.navecho
+# 🧭 NavEcho - AR Distance Tracker
 import android.content.Context
-import android.graphics.Bitmap
+> **Real-time distance measurement for accessibility using ARCore depth sensing**aphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.ImageFormat
+NavEcho is a React Native mobile application that provides real-time distance tracking using Google ARCore's depth API with intelligent fallback to camera autofocus. Designed with accessibility in mind, it offers progressive haptic feedback and voice announcements to help users navigate their environment.
 import android.graphics.Rect
-import android.graphics.YuvImage
-import android.hardware.camera2.CameraAccessException
-import android.hardware.camera2.CameraCaptureSession
+[![React Native](https://img.shields.io/badge/React%20Native-0.76.6-blue.svg)](https://reactnative.dev/)s.YuvImage
+[![ARCore](https://img.shields.io/badge/ARCore-1.48.0-green.svg)](https://developers.google.com/ar)import android.hardware.camera2.CameraAccessException
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.0-blue.svg)](https://www.typescriptlang.org/)
 import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraDevice
+---
 import android.hardware.camera2.CameraManager
-import android.hardware.camera2.CaptureRequest
-import android.hardware.camera2.CaptureResult
-import android.media.Image
-import android.media.ImageReader
-import android.os.Handler
-import android.os.HandlerThread
-import android.util.Log
-import android.view.Surface
-import com.facebook.react.bridge.ReactApplicationContext
-import com.facebook.react.bridge.ReactContextBaseJavaModule
-import com.facebook.react.bridge.ReactMethod
-import com.facebook.react.bridge.Promise
-import com.facebook.react.bridge.Arguments
-import com.facebook.react.modules.core.DeviceEventManagerModule
-import com.google.ar.core.*
-import com.google.ar.core.exceptions.*
-import java.io.ByteArrayOutputStream
-import java.nio.ByteBuffer
+## 🎯 Featurest android.hardware.camera2.CaptureRequest
+oid.hardware.camera2.CaptureResult
+- **Dual-Mode Distance Sensing**droid.media.Image
+  - Primary: ARCore Depth API (ToF/stereo cameras)import android.media.ImageReader
+  - Fallback: Camera2 autofocus distanceos.Handler
+  roid.os.HandlerThread
+- **Progressive Haptic Feedback**ort android.util.Log
+  - Starts at 4 meters with light vibrationimport android.view.Surface
+  - Increases intensity as objects get closerReactApplicationContext
+  - 6 distinct vibration patterns from gentle to intenseimport com.facebook.react.bridge.ReactContextBaseJavaModule
 
-class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
-
+- **Accessibility-First Design**import com.facebook.react.bridge.Promise
+  - Text-to-speech announcementsfacebook.react.bridge.Arguments
+  - High-contrast visual displayimport com.facebook.react.modules.core.DeviceEventManagerModule
+  - One-button interfacet com.google.ar.core.*
+  - Works without looking at screengoogle.ar.core.exceptions.*
+ByteArrayOutputStream
+- **Real-Time Performance**import java.nio.ByteBuffer
+  - 50ms update interval (20 Hz)
+  - Low latency: <100ms end-to-endDepthModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
+  - Optimized for battery efficiency
     private var session: Session? = null
-    private var isRunning = false
+---vate var isRunning = false
 
-    // Approximation mode using Camera2 if ARCore is unavailable
+## 🔬 Technology Stack
     private var approxMode = false
-    private var cameraManager: CameraManager? = null
-    private var cameraDevice: CameraDevice? = null
-    private var captureSession: CameraCaptureSession? = null
-    private var imageReader: ImageReader? = null
-    private var backgroundThread: HandlerThread? = null
-    private var backgroundHandler: Handler? = null
-    private var lastFocusDistanceMeters: Double = -1.0
-    private var smoothedApproxDistanceMeters: Double = -1.0
-    private var depthThread: HandlerThread? = null
-    private var depthHandler: Handler? = null
-    private var lastDepthMeters: Double = -1.0
-    private var lastCameraImage: Image? = null
-    private var lastJpegBytes: ByteArray? = null  // Store JPEG bytes directly
+### Frontend
+- **React Native 0.76.6** - Cross-platform mobile framework    private var cameraDevice: CameraDevice? = null
+- **TypeScript** - Type-safe developmentrivate var captureSession: CameraCaptureSession? = null
+- **React Hooks** - Modern state managementr imageReader: ImageReader? = null
+ private var backgroundThread: HandlerThread? = null
+### AR & Depth Sensing    private var backgroundHandler: Handler? = null
+- **Google ARCore 1.48.0** - Depth API for precise distance measurement
+- **Camera2 API** - Fallback autofocus distance calculation    private var smoothedApproxDistanceMeters: Double = -1.0
+- **Native Kotlin** - Performance-critical depth processingrivate var depthThread: HandlerThread? = null
+ndler: Handler? = null
+### Accessibility private var lastDepthMeters: Double = -1.0
+- **React Native TTS** - Voice announcements    private var lastCameraImage: Image? = null
+- **Vibration API** - Progressive haptic feedback patterns
     private val depthSampleIntervalMs = 50L
-    private var lastEmitMs: Long = 0
-    private val minEmitIntervalMs = 50L
-    private val temporalWindowSize = 5
+---rivate var lastEmitMs: Long = 0
+ val minEmitIntervalMs = 50L
+## 📐 How Distance Calculation Works val temporalWindowSize = 5
     private val temporalValues: ArrayDeque<Double> = ArrayDeque()
-    private val nearThresholdMeters = 1.5
-    private val urgentThresholdMeters = 0.7
-
-    override fun getName(): String = "ARCoreDepth"
-
-    @ReactMethod
-    fun startSession(promise: Promise) {
+### ARCore Depth API (Primary Method) nearThresholdMeters = 1.5
+ate val urgentThresholdMeters = 0.7
+1. **Depth Data Acquisition**: Utilizes ARCore's depth API to obtain real-time depth data from the environment.
+2. **Distance Calculation**: Calculates the distance to the nearest object in the camera's view using the depth data.    override fun getName(): String = "ARCoreDepth"
+3. **Coordinate Transformation**: Transforms coordinates from camera space to world space to interpret the depth data accurately.
+4. **Distance Filtering**: Applies a median filter to the distance data to remove outliers and noise, ensuring a stable distance measurement.    @ReactMethod
+5. **Result Output**: The filtered distance measurement is then used for triggering haptic feedback and voice announcements.
         try {
-            android.util.Log.d("ARCoreDepth", "Starting AR session...")
+### Camera2 Autofocus Distance (Fallback Method)og.d("ARCoreDepth", "Starting AR session...")
             val context = reactApplicationContext
-            
-            // Check ARCore availability
-            val availability = ArCoreApk.getInstance().checkAvailability(context)
+1. **Autofocus Trigger**: The Camera2 API's autofocus is triggered to estimate the distance to the nearest object.
+2. **Distance Estimation**: Calculates the distance based on the focal length and the size of the object in the camera frame.            // Check ARCore availability
+3. **Fallback Activation**: This method activates when the ARCore depth data is unavailable or unreliable, ensuring continuous functionality.
             android.util.Log.d("ARCoreDepth", "ARCore availability: $availability")
-            
+---
             if (availability != ArCoreApk.Availability.SUPPORTED_INSTALLED) {
-                android.util.Log.w("ARCoreDepth", "ARCore not available, falling back to Camera2 approximation")
-                startApproximationCamera(promise)
-                return
-            }
+## 🚀 Getting Started
+e)
+To get started with NavEcho, follow these steps:                return
 
-            // Create and configure session
-            session = Session(context)
-            val config = session!!.config.apply {
-                depthMode = Config.DepthMode.AUTOMATIC
-            }
-            session!!.configure(config)
+1. **Clone the repository**:
+   ```sh
+   git clone https://github.com/yourusername/navecho.git            session = Session(context)
+   cd navechoal config = session!!.config.apply {
+   ```                depthMode = Config.DepthMode.AUTOMATIC
 
-            // Resume session
-            session!!.resume()
-            isRunning = true
-            approxMode = false
-            
-            android.util.Log.d("ARCoreDepth", "AR session started successfully")
-            startDepthSampler()
-            promise.resolve("ARCore started - Depth ready")
-        } catch (e: UnavailableDeviceNotCompatibleException) {
-            android.util.Log.e("ARCoreDepth", "Device not compatible", e)
-            startApproximationCamera(promise)
-        } catch (e: UnavailableArcoreNotInstalledException) {
-            android.util.Log.e("ARCoreDepth", "ARCore not installed", e)
-            startApproximationCamera(promise)
-        } catch (e: Exception) {
+2. **Install dependencies**:
+   ```sh
+   npm installsume session
+   # or            session!!.resume()
+   yarn install
+   ```            approxMode = false
+
+3. **Install CocoaPods dependencies (iOS only)**:            android.util.Log.d("ARCoreDepth", "AR session started successfully")
+   ```sh
+   cd ios            promise.resolve("ARCore started - Depth ready")
+   pod install
+   cd ..
+   ```
+
+4. **Run the app**:
+   ```sh            startApproximationCamera(promise)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+NavEcho is not affiliated with or endorsed by Google or the ARCore team. ARCore is a trademark of Google LLC.## 🚨 Disclaimer---- **Open Source Contributors**: For their valuable contributions.- **Google ARCore Team**: For providing the ARCore Depth API.- **React Native Community**: For their incredible work on React Native.## 👤 Acknowledgements---NavEcho is licensed under the MIT License. See the [LICENSE](LICENSE) file for more information.## 📄 License---Please ensure your code follows the existing style and includes appropriate tests.6. **Open a pull request**.5. **Push to the branch**: `git push origin feature/YourFeature`.4. **Commit your changes**: `git commit -m 'Add some feature'`.3. **Make your changes**.2. **Create a new branch**: `git checkout -b feature/YourFeature`.1. **Fork the repository**.We welcome contributions to NavEcho! To contribute, please follow these steps:## 🤝 Contributing---- [TypeScript Documentation](https://www.typescriptlang.org/docs/) - Learn about TypeScript and how to use it effectively.- [ARCore Documentation](https://developers.google.com/ar/develop) - Learn about ARCore and its capabilities.- [React Native Documentation](https://reactnative.dev/docs/getting-started) - Learn more about React Native.To learn more about the technologies used in NavEcho, check out the following resources:## 📚 Learn More---- **Performance Issues**: For best performance, close other applications running in the background.- **ARCore Issues**: Make sure your device is ARCore compatible and has the latest version installed.- **Installation Issues**: Ensure all dependencies are correctly installed. Refer to the [React Native Environment Setup](https://reactnative.dev/docs/environment-setup) for guidance.## 🛠 Troubleshooting---- **Calibration**: Calibrate the app if measurements seem inaccurate. Follow the in-app instructions for calibration.- **Changing Modes**: Switch between AR mode and Camera2 mode in the settings.- **Measuring Distance**: Point your device's camera at the object. The app will announce the distance and provide haptic feedback.## 📱 Usage---   ```   npm run ios   # or   npm run android        } catch (e: Exception) {
             android.util.Log.e("ARCoreDepth", "Start error", e)
             startApproximationCamera(promise)
         }
