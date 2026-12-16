@@ -113,14 +113,11 @@ dependencies {
     implementation("com.facebook.react:react-android")
     implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion"
     implementation 'com.google.ar:core:1.48.0'
-    implementation 'org.tensorflow:tensorflow-lite:2.14.0'
-    implementation('org.tensorflow:tensorflow-lite-support:0.4.4') {
-        exclude group: 'com.android.support'
-    }
 
-    // Google ML Kit Vision
-    implementation 'com.google.mlkit:object-detection:16.0.0'
-    implementation 'com.google.mlkit:vision-common:17.3.0'
+    // YOLOv8n runs on-device through ONNX Runtime (model: src/main/assets/yolov8n.onnx)
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.20.0'
+
+    testImplementation 'junit:junit:4.13.2'
 
     // Force AndroidX versions to avoid conflicts
     implementation 'androidx.core:core:1.13.1'
