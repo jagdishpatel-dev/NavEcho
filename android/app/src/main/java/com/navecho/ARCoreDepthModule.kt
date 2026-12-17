@@ -1,271 +1,352 @@
-# 🧭 NavEcho - AR Distance Tracker
+package com.navecho
+
+import android.annotation.SuppressLint
 import android.content.Context
-> **Real-time distance measurement for accessibility using ARCore depth sensing**aphics.Bitmap
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-NavEcho is a React Native mobile application that provides real-time distance tracking using Google ARCore's depth API with intelligent fallback to camera autofocus. Designed with accessibility in mind, it offers progressive haptic feedback and voice announcements to help users navigate their environment.
+import android.graphics.ImageFormat
 import android.graphics.Rect
-[![React Native](https://img.shields.io/badge/React%20Native-0.76.6-blue.svg)](https://reactnative.dev/)s.YuvImage
-[![ARCore](https://img.shields.io/badge/ARCore-1.48.0-green.svg)](https://developers.google.com/ar)import android.hardware.camera2.CameraAccessException
-[![TypeScript](https://img.shields.io/badge/TypeScript-5.0-blue.svg)](https://www.typescriptlang.org/)
+import android.graphics.YuvImage
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
----
+import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
-## 🎯 Featurest android.hardware.camera2.CaptureRequest
-oid.hardware.camera2.CaptureResult
-- **Dual-Mode Distance Sensing**droid.media.Image
-  - Primary: ARCore Depth API (ToF/stereo cameras)import android.media.ImageReader
-  - Fallback: Camera2 autofocus distanceos.Handler
-  roid.os.HandlerThread
-- **Progressive Haptic Feedback**ort android.util.Log
-  - Starts at 4 meters with light vibrationimport android.view.Surface
-  - Increases intensity as objects get closerReactApplicationContext
-  - 6 distinct vibration patterns from gentle to intenseimport com.facebook.react.bridge.ReactContextBaseJavaModule
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.media.Image
+import android.media.ImageReader
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.util.Log
+import android.view.Surface
+import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.Promise
+import com.facebook.react.bridge.ReactApplicationContext
+import com.facebook.react.bridge.ReactContextBaseJavaModule
+import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.WritableMap
+import com.facebook.react.modules.core.DeviceEventManagerModule
+import com.google.ar.core.ArCoreApk
+import com.google.ar.core.Config
+import com.google.ar.core.Frame
+import com.google.ar.core.Session
+import com.google.ar.core.exceptions.NotYetAvailableException
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
-- **Accessibility-First Design**import com.facebook.react.bridge.Promise
-  - Text-to-speech announcementsfacebook.react.bridge.Arguments
-  - High-contrast visual displayimport com.facebook.react.modules.core.DeviceEventManagerModule
-  - One-button interfacet com.google.ar.core.*
-  - Works without looking at screengoogle.ar.core.exceptions.*
-ByteArrayOutputStream
-- **Real-Time Performance**import java.nio.ByteBuffer
-  - 50ms update interval (20 Hz)
-  - Low latency: <100ms end-to-endDepthModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
-  - Optimized for battery efficiency
+/**
+ * Native sensing for NavEcho. Estimates the distance straight ahead and identifies objects, then
+ * sends both to JavaScript as events:
+ *
+ *  - "DepthUpdate"     { distanceMeters, nearestMeters?, mode }            up to 20 times a second
+ *  - "ObjectsDetected" { objects[], aheadLabel?, aheadDistanceMeters? }    about 3 times a second
+ *
+ * Distance source, in order of preference:
+ *  1. ARCore Depth API (depth from motion, no LiDAR needed). Median of the center region, filtered
+ *     over time. Falls back to (2) if ARCore or depth is unsupported, or no depth arrives in 5 s.
+ *  2. Camera2 autofocus: LENS_FOCUS_DISTANCE is in diopters, so meters = 1 / diopters.
+ *
+ * Objects: YOLOv8n on ONNX Runtime (see [YoloOnnxDetector]). With ARCore depth, each box also gets
+ * its own distance from the depth image.
+ *
+ * Assumes the phone is held upright (portrait) with a back camera whose sensor is rotated 90 degrees,
+ * which is true for almost all phones.
+ */
+class ARCoreDepthModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
+
+    private enum class Mode(val label: String) { NONE("none"), ARCORE("ARCore"), CAMERA2("Camera2") }
+
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+    private val running = AtomicBoolean(false)
+    @Volatile private var mode = Mode.NONE
+
+    // ARCore state (sensing thread only)
     private var session: Session? = null
----vate var isRunning = false
-
-## 🔬 Technology Stack
-    private var approxMode = false
-### Frontend
-- **React Native 0.76.6** - Cross-platform mobile framework    private var cameraDevice: CameraDevice? = null
-- **TypeScript** - Type-safe developmentrivate var captureSession: CameraCaptureSession? = null
-- **React Hooks** - Modern state managementr imageReader: ImageReader? = null
- private var backgroundThread: HandlerThread? = null
-### AR & Depth Sensing    private var backgroundHandler: Handler? = null
-- **Google ARCore 1.48.0** - Depth API for precise distance measurement
-- **Camera2 API** - Fallback autofocus distance calculation    private var smoothedApproxDistanceMeters: Double = -1.0
-- **Native Kotlin** - Performance-critical depth processingrivate var depthThread: HandlerThread? = null
-ndler: Handler? = null
-### Accessibility private var lastDepthMeters: Double = -1.0
-- **React Native TTS** - Voice announcements    private var lastCameraImage: Image? = null
-- **Vibration API** - Progressive haptic feedback patterns
-    private val depthSampleIntervalMs = 50L
----rivate var lastEmitMs: Long = 0
- val minEmitIntervalMs = 50L
-## 📐 How Distance Calculation Works val temporalWindowSize = 5
-    private val temporalValues: ArrayDeque<Double> = ArrayDeque()
-### ARCore Depth API (Primary Method) nearThresholdMeters = 1.5
-ate val urgentThresholdMeters = 0.7
-1. **Depth Data Acquisition**: Utilizes ARCore's depth API to obtain real-time depth data from the environment.
-2. **Distance Calculation**: Calculates the distance to the nearest object in the camera's view using the depth data.    override fun getName(): String = "ARCoreDepth"
-3. **Coordinate Transformation**: Transforms coordinates from camera space to world space to interpret the depth data accurately.
-4. **Distance Filtering**: Applies a median filter to the distance data to remove outliers and noise, ensuring a stable distance measurement.    @ReactMethod
-5. **Result Output**: The filtered distance measurement is then used for triggering haptic feedback and voice announcements.
-        try {
-### Camera2 Autofocus Distance (Fallback Method)og.d("ARCoreDepth", "Starting AR session...")
-            val context = reactApplicationContext
-1. **Autofocus Trigger**: The Camera2 API's autofocus is triggered to estimate the distance to the nearest object.
-2. **Distance Estimation**: Calculates the distance based on the focal length and the size of the object in the camera frame.            // Check ARCore availability
-3. **Fallback Activation**: This method activates when the ARCore depth data is unavailable or unreliable, ensuring continuous functionality.
-            android.util.Log.d("ARCoreDepth", "ARCore availability: $availability")
----
-            if (availability != ArCoreApk.Availability.SUPPORTED_INSTALLED) {
-## 🚀 Getting Started
-e)
-To get started with NavEcho, follow these steps:                return
-
-1. **Clone the repository**:
-   ```sh
-   git clone https://github.com/yourusername/navecho.git            session = Session(context)
-   cd navechoal config = session!!.config.apply {
-   ```                depthMode = Config.DepthMode.AUTOMATIC
-
-2. **Install dependencies**:
-   ```sh
-   npm installsume session
-   # or            session!!.resume()
-   yarn install
-   ```            approxMode = false
-
-3. **Install CocoaPods dependencies (iOS only)**:            android.util.Log.d("ARCoreDepth", "AR session started successfully")
-   ```sh
-   cd ios            promise.resolve("ARCore started - Depth ready")
-   pod install
-   cd ..
-   ```
-
-4. **Run the app**:
-   ```sh            startApproximationCamera(promise)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-NavEcho is not affiliated with or endorsed by Google or the ARCore team. ARCore is a trademark of Google LLC.## 🚨 Disclaimer---- **Open Source Contributors**: For their valuable contributions.- **Google ARCore Team**: For providing the ARCore Depth API.- **React Native Community**: For their incredible work on React Native.## 👤 Acknowledgements---NavEcho is licensed under the MIT License. See the [LICENSE](LICENSE) file for more information.## 📄 License---Please ensure your code follows the existing style and includes appropriate tests.6. **Open a pull request**.5. **Push to the branch**: `git push origin feature/YourFeature`.4. **Commit your changes**: `git commit -m 'Add some feature'`.3. **Make your changes**.2. **Create a new branch**: `git checkout -b feature/YourFeature`.1. **Fork the repository**.We welcome contributions to NavEcho! To contribute, please follow these steps:## 🤝 Contributing---- [TypeScript Documentation](https://www.typescriptlang.org/docs/) - Learn about TypeScript and how to use it effectively.- [ARCore Documentation](https://developers.google.com/ar/develop) - Learn about ARCore and its capabilities.- [React Native Documentation](https://reactnative.dev/docs/getting-started) - Learn more about React Native.To learn more about the technologies used in NavEcho, check out the following resources:## 📚 Learn More---- **Performance Issues**: For best performance, close other applications running in the background.- **ARCore Issues**: Make sure your device is ARCore compatible and has the latest version installed.- **Installation Issues**: Ensure all dependencies are correctly installed. Refer to the [React Native Environment Setup](https://reactnative.dev/docs/environment-setup) for guidance.## 🛠 Troubleshooting---- **Calibration**: Calibrate the app if measurements seem inaccurate. Follow the in-app instructions for calibration.- **Changing Modes**: Switch between AR mode and Camera2 mode in the settings.- **Measuring Distance**: Point your device's camera at the object. The app will announce the distance and provide haptic feedback.## 📱 Usage---   ```   npm run ios   # or   npm run android        } catch (e: Exception) {
-            android.util.Log.e("ARCoreDepth", "Start error", e)
-            startApproximationCamera(promise)
+    private var offscreenGl: OffscreenGl? = null
+    private val depthFilter = DepthFilter()
+    @Volatile private var depthSnapshot: DepthSnapshot? = null
+    private var arStartMs = 0L
+    private var hasDepth = false
+
+    // Camera2 fallback state (sensing thread only, except lastJpeg)
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    @Volatile private var lastJpeg: ByteArray? = null
+    private val focusEma = Ema()
+
+    @Volatile private var centerMeters = -1.0
+    private var lastEmitMs = 0L
+    private var lastDetectMs = 0L
+
+    // Detection runs on its own thread so it never delays the 20 Hz depth loop.
+    private val detectExecutor = Executors.newSingleThreadExecutor()
+    private val detectBusy = AtomicBoolean(false)
+    private var detector: YoloOnnxDetector? = null // detect thread only
+    @Volatile private var detectFailures = 0
+
+    override fun getName(): String = "ARCoreDepth"
+
+    // ---------------------------------------------------------------- JS API
+
+    @ReactMethod
+    fun startSession(promise: Promise) {
+        if (reactApplicationContext.checkSelfPermission(android.Manifest.permission.CAMERA) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            promise.reject("PERMISSION", "Camera permission not granted")
+            return
+        }
+        if (!running.compareAndSet(false, true)) {
+            promise.resolve("Already running: ${mode.label}")
+            return
+        }
+        val t = HandlerThread("NavEchoSensing").also { it.start() }
+        thread = t
+        handler = Handler(t.looper).also { it.post { startOnSensingThread(promise) } }
+    }
+
+    @ReactMethod
+    fun stopSession(promise: Promise) {
+        val h = handler
+        val t = thread
+        if (!running.getAndSet(false) || h == null || t == null) {
+            promise.resolve("stopped")
+            return
+        }
+        h.post {
+            teardown()
+            if (thread === t) {
+                thread = null
+                handler = null
+            }
+            t.quitSafely()
+            promise.resolve("stopped")
         }
     }
 
-    private fun startApproximationCamera(promise: Promise) {
-        try {
-            val context = reactApplicationContext
-            cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    @ReactMethod
+    fun getCurrentDepth(promise: Promise) {
+        promise.resolve(centerMeters)
+    }
 
-            val cameraId = selectBackCamera(cameraManager!!)
+    @ReactMethod
+    fun addListener(eventName: String) {
+        // Required by React Native's event emitter; nothing to do.
+    }
+
+    @ReactMethod
+    fun removeListeners(count: Int) {
+        // Required by React Native's event emitter; nothing to do.
+    }
+
+    override fun invalidate() {
+        running.set(false)
+        handler?.post { teardown() }
+        thread?.quitSafely()
+        detectExecutor.execute { detector?.close(); detector = null }
+        detectExecutor.shutdown()
+        super.invalidate()
+    }
+
+    // ---------------------------------------------------------------- startup
+
+    private fun startOnSensingThread(promise: Promise) {
+        val started = try {
+            tryStartArCore()
+        } catch (e: Exception) {
+            Log.w(TAG, "ARCore start failed, using Camera2: ${e.message}", e)
+            false
+        }
+        if (started) {
+            promise.resolve("ARCore depth")
+            handler?.post(arLoop)
+        } else {
+            releaseArCore()
+            startCamera2(promise)
+        }
+    }
+
+    /** Returns true if an ARCore session with depth is running. Throws or returns false otherwise. */
+    private fun tryStartArCore(): Boolean {
+        val context = reactApplicationContext
+        val availability = ArCoreApk.getInstance().checkAvailability(context)
+        if (availability != ArCoreApk.Availability.SUPPORTED_INSTALLED) {
+            Log.i(TAG, "ARCore not ready ($availability)")
+            return false
+        }
+
+        val s = Session(context)
+        session = s
+        if (!s.isDepthModeSupported(Config.DepthMode.AUTOMATIC)) {
+            Log.i(TAG, "ARCore depth not supported on this device")
+            return false
+        }
+        val config = s.config
+        config.depthMode = Config.DepthMode.AUTOMATIC
+        config.updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+        config.focusMode = Config.FocusMode.AUTO
+        s.configure(config)
+
+        // ARCore refuses to update() until a camera texture is set. We never draw the camera, so a
+        // texture on a 1x1 off-screen GL surface is enough. The GL context must stay on this thread.
+        val gl = OffscreenGl().also { it.init() }
+        offscreenGl = gl
+        s.setCameraTextureName(gl.textureId)
+        s.setDisplayGeometry(Surface.ROTATION_0, 1080, 1920)
+        s.resume()
+
+        mode = Mode.ARCORE
+        arStartMs = SystemClock.uptimeMillis()
+        hasDepth = false
+        depthFilter.reset()
+        return true
+    }
+
+    private fun releaseArCore() {
+        try {
+            session?.pause()
+        } catch (e: Exception) {
+            Log.w(TAG, "pause failed", e)
+        }
+        session?.close()
+        session = null
+        offscreenGl?.release()
+        offscreenGl = null
+        if (mode == Mode.ARCORE) mode = Mode.NONE
+    }
+
+    // ---------------------------------------------------------------- ARCore loop
+
+    private val arLoop = object : Runnable {
+        override fun run() {
+            if (!running.get() || mode != Mode.ARCORE) return
+            val s = session ?: return
+            try {
+                val frame = s.update()
+                readDepth(frame)
+                if (mode != Mode.ARCORE) return // readDepth switched to Camera2
+                maybeDetectFromArCore(frame)
+            } catch (e: Exception) {
+                Log.e(TAG, "AR frame error", e)
+            }
+            if (mode == Mode.ARCORE) handler?.postDelayed(this, DEPTH_INTERVAL_MS)
+        }
+    }
+
+    private fun readDepth(frame: Frame) {
+        val snapshot = try {
+            frame.acquireDepthImage16Bits().use { image ->
+                val plane = image.planes[0]
+                val shorts = plane.buffer.order(ByteOrder.nativeOrder()).asShortBuffer()
+                val data = ShortArray(shorts.remaining())
+                shorts.get(data)
+                DepthSnapshot(image.width, image.height, plane.rowStride / 2, data)
+            }
+        } catch (e: NotYetAvailableException) {
+            // Depth-from-motion needs the phone to move a little first. Give up after a while.
+            if (!hasDepth && SystemClock.uptimeMillis() - arStartMs > NO_DEPTH_TIMEOUT_MS) {
+                Log.i(TAG, "No ARCore depth after ${NO_DEPTH_TIMEOUT_MS} ms, switching to Camera2")
+                releaseArCore()
+                startCamera2(null)
+            }
+            return
+        }
+
+        hasDepth = true
+        depthSnapshot = snapshot
+        val window = snapshot.window(snapshot.width / 2, snapshot.height / 2, 2) // 5 x 5 center
+        val nearest = window.minOrNull() ?: -1.0
+        val distance = depthFilter.update(DistanceMath.median(window), nearest)
+        if (distance > 0) {
+            centerMeters = distance
+            emitDepth(distance, nearest)
+        }
+    }
+
+    private fun maybeDetectFromArCore(frame: Frame) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastDetectMs < DETECT_INTERVAL_MS || detectBusy.get() || detectFailures >= MAX_DETECT_FAILURES) return
+        val bitmap: Bitmap? = try {
+            frame.acquireCameraImage().use { imageToUprightBitmap(it) }
+        } catch (e: NotYetAvailableException) {
+            null
+        }
+        if (bitmap == null) return
+        lastDetectMs = now
+        submitDetection(bitmap, depthSnapshot)
+    }
+
+    private fun imageToUprightBitmap(image: Image): Bitmap? {
+        val y = image.planes[0]
+        val u = image.planes[1]
+        val v = image.planes[2]
+        val nv21 = YuvConverter.toNv21(
+            image.width, image.height,
+            y.buffer.toByteArray(), y.rowStride,
+            u.buffer.toByteArray(), v.buffer.toByteArray(),
+            u.rowStride, u.pixelStride,
+        )
+        val jpeg = ByteArrayOutputStream().also {
+            YuvImage(nv21, ImageFormat.NV21, image.width, image.height, null)
+                .compressToJpeg(Rect(0, 0, image.width, image.height), 85, it)
+        }.toByteArray()
+        val raw = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return null
+        val upright = YoloOnnxDetector.rotateToPortrait(raw)
+        raw.recycle()
+        return upright
+    }
+
+    private fun ByteBuffer.toByteArray(): ByteArray {
+        val copy = duplicate()
+        copy.rewind()
+        return ByteArray(copy.remaining()).also { copy.get(it) }
+    }
+
+    // ---------------------------------------------------------------- Camera2 fallback
+
+    @SuppressLint("MissingPermission") // checked in startSession
+    private fun startCamera2(promise: Promise?) {
+        try {
+            val manager = reactApplicationContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val cameraId = manager.cameraIdList.firstOrNull {
+                manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            }
             if (cameraId == null) {
-                promise.reject("CAMERA_ERROR", "No back-facing camera available")
+                failStart(promise, "CAMERA_ERROR", "No back-facing camera available")
                 return
             }
 
-            // Start background thread
-            backgroundThread = HandlerThread("CameraApproxThread").also { it.start() }
-            backgroundHandler = Handler(backgroundThread!!.looper)
-
-            // Prepare an ImageReader to receive JPEG frames directly
-            imageReader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2)
-            
-            // Set up image available listener to capture frames
-            imageReader?.setOnImageAvailableListener({ reader ->
+            val reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2)
+            imageReader = reader
+            reader.setOnImageAvailableListener({ r ->
                 try {
-                    val image = reader.acquireLatestImage()
-                    if (image != null) {
-                        try {
-                            // Extract JPEG bytes immediately while image is valid
-                            if (image.format == ImageFormat.JPEG) {
-                                val buffer = image.planes[0].buffer
-                                buffer.rewind()
-                                val bytes = ByteArray(buffer.remaining())
-                                buffer.get(bytes)
-                                
-                                // Rotate image 90 degrees for correct orientation
-                                val rotatedBytes = rotateJpeg(bytes, 90)
-                                lastJpegBytes = rotatedBytes
-                                Log.d("ARCoreDepth", "Captured and rotated JPEG: ${rotatedBytes.size} bytes")
-                            }
-                        } finally {
-                            image.close()  // Close immediately after reading
-                        }
+                    r.acquireLatestImage()?.use { image ->
+                        if (image.format == ImageFormat.JPEG) lastJpeg = image.planes[0].buffer.toByteArray()
                     }
                 } catch (e: Exception) {
-                    Log.e("ARCoreDepth", "Image available error", e)
+                    Log.e(TAG, "Camera2 image error", e)
                 }
-            }, backgroundHandler)
+            }, handler)
 
-            val stateCallback = object : CameraDevice.StateCallback() {
+            manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
                     cameraDevice = device
-                    try {
-                        val surfaces = mutableListOf<Surface>(imageReader!!.surface)
-                        device.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
-                            override fun onConfigured(session: CameraCaptureSession) {
-                                captureSession = session
-                                try {
-                                    val requestBuilder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                                    requestBuilder.addTarget(imageReader!!.surface)
-                                    requestBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-
-                                    val captureCallback = object : CameraCaptureSession.CaptureCallback() {
-                                        override fun onCaptureCompleted(
-                                            session: CameraCaptureSession,
-                                            request: CaptureRequest,
-                                            result: android.hardware.camera2.TotalCaptureResult
-                                        ) {
-                                            val diopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
-                                            if (diopters != null && diopters > 0f) {
-                                                // Distance in meters is approximately 1 / diopters
-                                                lastFocusDistanceMeters = (1.0 / diopters.toDouble())
-                                                // Exponential smoothing and emit event
-                                                smoothedApproxDistanceMeters = if (smoothedApproxDistanceMeters < 0) {
-                                                    lastFocusDistanceMeters
-                                                } else {
-                                                    0.7 * smoothedApproxDistanceMeters + 0.3 * lastFocusDistanceMeters
-                                                }
-                                                emitDepth(smoothedApproxDistanceMeters, smoothedApproxDistanceMeters, "Approx")
-                                                Log.d("ARCoreDepth", "Approx distance (focus): ${smoothedApproxDistanceMeters}m")
-                                            }
-                                        }
-                                    }
-
-                                    session.setRepeatingRequest(requestBuilder.build(), captureCallback, backgroundHandler)
-                                    approxMode = true
-                                    isRunning = true
-                                    promise.resolve("Camera Approx Mode - Using focus distance")
-                                } catch (e: Exception) {
-                                    Log.e("ARCoreDepth", "Failed to start repeating request", e)
-                                    promise.reject("CAMERA_ERROR", "Failed to start capture: ${e.message}")
-                                }
-                            }
-
-                            override fun onConfigureFailed(session: CameraCaptureSession) {
-                                promise.reject("CAMERA_ERROR", "Capture session configuration failed")
-                            }
-                        }, backgroundHandler)
-                    } catch (e: Exception) {
-                        Log.e("ARCoreDepth", "Failed to create capture session", e)
-                        promise.reject("CAMERA_ERROR", "Failed to create capture session: ${e.message}")
-                    }
+                    startCaptureSession(device, reader, promise)
                 }
 
                 override fun onDisconnected(device: CameraDevice) {
@@ -274,528 +355,240 @@ NavEcho is not affiliated with or endorsed by Google or the ARCore team. ARCore 
                 }
 
                 override fun onError(device: CameraDevice, error: Int) {
-                    Log.e("ARCoreDepth", "Camera device error: $error")
                     device.close()
                     cameraDevice = null
-                    promise.reject("CAMERA_ERROR", "Camera error: $error")
+                    failStart(promise, "CAMERA_ERROR", "Camera error: $error")
                 }
-            }
-
-            if (reactApplicationContext.checkSelfPermission(android.Manifest.permission.CAMERA) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                promise.reject("PERMISSION", "Camera permission not granted")
-                return
-            }
-
-            cameraManager!!.openCamera(cameraId, stateCallback, backgroundHandler)
-        } catch (e: CameraAccessException) {
-            Log.e("ARCoreDepth", "Camera access exception", e)
-            promise.reject("CAMERA_ERROR", e.message)
+            }, handler)
         } catch (e: Exception) {
-            Log.e("ARCoreDepth", "Camera approximation start error", e)
-            promise.reject("CAMERA_ERROR", e.message)
+            Log.e(TAG, "Camera2 start error", e)
+            failStart(promise, "CAMERA_ERROR", e.message)
         }
     }
 
-    private fun selectBackCamera(manager: CameraManager): String? {
-        return try {
-            for (id in manager.cameraIdList) {
-                val chars = manager.getCameraCharacteristics(id)
-                val facing = chars.get(CameraCharacteristics.LENS_FACING)
-                if (facing != null && facing == CameraCharacteristics.LENS_FACING_BACK) {
-                    return id
-                }
-            }
-            null
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "Failed to select back camera", e)
-            null
-        }
-    }
-
-    @ReactMethod
-    fun stopSession(promise: Promise) {
+    private fun startCaptureSession(device: CameraDevice, reader: ImageReader, promise: Promise?) {
         try {
-            session?.pause()
-            session?.close()
-            session = null
-            isRunning = false
-            approxMode = false
-
-            // Stop camera approximation if running
-            stopApproximationCamera()
-            // Stop ARCore depth sampler
-            stopDepthSampler()
-            promise.resolve("ARCore stopped")
-        } catch (e: Exception) {
-            promise.reject("STOP_ERROR", e.message)
-        }
-    }
-
-    private fun stopApproximationCamera() {
-        try {
-            lastCameraImage?.close()
-            lastCameraImage = null
-            captureSession?.close()
-            captureSession = null
-            cameraDevice?.close()
-            cameraDevice = null
-            imageReader?.close()
-            imageReader = null
-            backgroundThread?.quitSafely()
-            backgroundThread = null
-            backgroundHandler = null
-            lastFocusDistanceMeters = -1.0
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "Error stopping camera approximation", e)
-        }
-    }
-
-    private fun startDepthSampler() {
-        try {
-            if (depthThread != null) return
-            depthThread = HandlerThread("ARCoreDepthSampler").also { it.start() }
-            depthHandler = Handler(depthThread!!.looper)
-            lastDepthMeters = -1.0
-            depthHandler?.post(depthSampleRunnable)
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "Failed to start depth sampler", e)
-        }
-    }
-
-    private fun stopDepthSampler() {
-        try {
-            depthThread?.quitSafely()
-            depthThread = null
-            depthHandler = null
-            lastDepthMeters = -1.0
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "Failed to stop depth sampler", e)
-        }
-    }
-
-    private val depthSampleRunnable = object : Runnable {
-        override fun run() {
-            try {
-                val s = session
-                if (s == null || !isRunning || approxMode) {
-                    scheduleNext()
-                    return
-                }
-
-                val frame = s.update()
-                try {
-                    val depthImage = frame.acquireDepthImage16Bits()
-                    val width = depthImage.width
-                    val height = depthImage.height
-
-                    val plane = depthImage.planes[0]
-                    val shortBuffer = plane.buffer.asShortBuffer()
-                    val rowStrideBytes = plane.rowStride
-                    val pixelStrideBytes = plane.pixelStride
-
-                    val centerX = width / 2
-                    val centerY = height / 2
-                    val windowRadius = 2 // 5x5 for precision
-                    val samples = ArrayList<Double>(25)
-
-                    for (dy in -windowRadius..windowRadius) {
-                        val y = centerY + dy
-                        if (y < 0 || y >= height) continue
-                        for (dx in -windowRadius..windowRadius) {
-                            val x = centerX + dx
-                            if (x < 0 || x >= width) continue
-                            val indexBytes = y * rowStrideBytes + x * pixelStrideBytes
-                            val indexShorts = indexBytes / 2
-                            val depthMm = shortBuffer.get(indexShorts).toInt() and 0xFFFF
-                            if (depthMm > 0) {
-                                samples.add(depthMm / 1000.0)
+            device.createCaptureSession(
+                listOf(reader.surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(session: CameraCaptureSession) {
+                        captureSession = session
+                        try {
+                            val request = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                                addTarget(reader.surface)
+                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                             }
+                            session.setRepeatingRequest(request.build(), focusCallback, handler)
+                            mode = Mode.CAMERA2
+                            focusEma.reset()
+                            promise?.resolve("Camera2 focus distance")
+                        } catch (e: Exception) {
+                            failStart(promise, "CAMERA_ERROR", "Failed to start capture: ${e.message}")
                         }
                     }
 
-                    depthImage.close()
-
-                    val roiMedianMeters = if (samples.isEmpty()) -1.0 else median(samples)
-                    val nearestMeters = if (samples.isEmpty()) -1.0 else samples.minOrNull() ?: -1.0
-
-                    if (roiMedianMeters > 0) {
-                        temporalValues.addLast(roiMedianMeters)
-                        while (temporalValues.size > temporalWindowSize) {
-                            temporalValues.removeFirst()
-                        }
-                        // Adaptive: if nearest is much closer or urgent, prefer nearest for immediacy
-                        val temporalMedian = median(ArrayList(temporalValues))
-                        lastDepthMeters = if (nearestMeters > 0 && (
-                                nearestMeters <= urgentThresholdMeters ||
-                                (temporalMedian > 0 && temporalMedian - nearestMeters >= 0.3)
-                            )) {
-                            nearestMeters
-                        } else {
-                            temporalMedian
-                        }
-                        emitDepth(lastDepthMeters, nearestMeters, "ARCore")
-                    } else {
-                        lastDepthMeters = -1.0
+                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                        failStart(promise, "CAMERA_ERROR", "Capture session configuration failed")
                     }
-                } catch (e: NotYetAvailableException) {
-                    // Keep lastDepthMeters as-is
-                } catch (e: Exception) {
-                    Log.e("ARCoreDepth", "Depth sampler error", e)
+                },
+                handler,
+            )
+        } catch (e: Exception) {
+            failStart(promise, "CAMERA_ERROR", "Failed to create capture session: ${e.message}")
+        }
+    }
+
+    private val focusCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult,
+        ) {
+            val diopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: return
+            val meters = DistanceMath.focusDiopterToMeters(diopters.toDouble())
+            if (meters <= 0) return
+            val smoothed = focusEma.update(meters)
+            centerMeters = smoothed
+            emitDepth(smoothed, smoothed)
+            maybeDetectFromCamera2()
+        }
+    }
+
+    private fun maybeDetectFromCamera2() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastDetectMs < DETECT_INTERVAL_MS || detectBusy.get() || detectFailures >= MAX_DETECT_FAILURES) return
+        val jpeg = lastJpeg ?: return
+        val raw = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return
+        val upright = YoloOnnxDetector.rotateToPortrait(raw)
+        raw.recycle()
+        lastDetectMs = now
+        submitDetection(upright, null) // autofocus gives one distance for the whole view, not per object
+    }
+
+    private fun failStart(promise: Promise?, code: String, message: String?) {
+        teardown()
+        running.set(false)
+        thread?.quitSafely()
+        thread = null
+        handler = null
+        promise?.reject(code, message)
+    }
+
+    // ---------------------------------------------------------------- detection
+
+    private fun submitDetection(bitmap: Bitmap, depth: DepthSnapshot?) {
+        detectBusy.set(true)
+        detectExecutor.execute {
+            try {
+                val yolo = detector ?: YoloOnnxDetector(reactApplicationContext).also { detector = it }
+                val objects = yolo.detect(bitmap).map {
+                    DetectedObject(it, depth?.metersForPortraitBox(it) ?: -1.0)
                 }
-            } catch (e: Exception) {
-                Log.e("ARCoreDepth", "Depth sampler outer error", e)
+                detectFailures = 0
+                emitObjects(objects)
+            } catch (t: Throwable) {
+                detectFailures++
+                Log.e(TAG, "Detection failed ($detectFailures/$MAX_DETECT_FAILURES); distance still works", t)
             } finally {
-                scheduleNext()
-            }
-        }
-
-        private fun scheduleNext() {
-            depthHandler?.postDelayed(this, depthSampleIntervalMs)
-        }
-    }
-
-    private fun median(values: List<Double>): Double {
-        if (values.isEmpty()) return -1.0
-        val sorted = values.sorted()
-        val n = sorted.size
-        return if (n % 2 == 1) sorted[n / 2] else (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
-    }
-
-    @ReactMethod
-    fun getCurrentDepth(promise: Promise) {
-        if (!isRunning) {
-            android.util.Log.d("ARCoreDepth", "Session not running")
-            promise.resolve(-1.0)
-            return
-        }
-
-        // Approximation mode using focus distance
-        if (approxMode) {
-            val dist = lastFocusDistanceMeters
-            if (dist > 0) {
-                // Exponential smoothing for more stable readings
-                smoothedApproxDistanceMeters = if (smoothedApproxDistanceMeters < 0) {
-                    dist
-                } else {
-                    0.7 * smoothedApproxDistanceMeters + 0.3 * dist
-                }
-                emitDepth(smoothedApproxDistanceMeters, smoothedApproxDistanceMeters, "Approx")
-                promise.resolve(smoothedApproxDistanceMeters)
-            } else {
-                promise.resolve(-1.0)
-            }
-            return
-        }
-
-        // Return cached value instantly for low-latency reads
-        promise.resolve(lastDepthMeters)
-    }
-
-    @ReactMethod
-    fun getCameraFrame(promise: Promise) {
-        if (!isRunning) {
-            promise.reject("NOT_RUNNING", "AR session not running")
-            return
-        }
-
-        try {
-            // Handle approximation mode (Camera2 with JPEG)
-            if (approxMode) {
-                val jpegBytes = lastJpegBytes
-                if (jpegBytes == null) {
-                    promise.reject("NO_FRAME", "Camera frame not yet available. Please wait a moment.")
-                    return
-                }
-                
-                Log.d("ARCoreDepth", "Using cached JPEG: ${jpegBytes.size} bytes")
-                
-                try {
-                    val base64 = android.util.Base64.encodeToString(jpegBytes, android.util.Base64.NO_WRAP)
-                    Log.d("ARCoreDepth", "Base64 encoded: ${base64.length} chars")
-                    promise.resolve(base64)
-                } catch (e: Exception) {
-                    Log.e("ARCoreDepth", "Camera2 frame error", e)
-                    promise.reject("ERROR", "Camera2 failed: ${e.message}")
-                }
-                return
-            }
-            
-            // Handle ARCore mode
-            val s = session
-            if (s == null) {
-                promise.reject("NO_SESSION", "AR session not available")
-                return
-            }
-
-            val frame = s.update()
-            try {
-                val cameraImage = frame.acquireCameraImage()
-                Log.d("ARCoreDepth", "Converting ARCore frame: ${cameraImage.width}x${cameraImage.height}, format=${cameraImage.format}")
-                
-                // Convert YUV image to JPEG/Base64
-                val imageBytes = yuv420ToJpeg(cameraImage)
-                cameraImage.close()
-                
-                if (imageBytes != null) {
-                    Log.d("ARCoreDepth", "Converted to JPEG: ${imageBytes.size} bytes")
-                    val base64 = android.util.Base64.encodeToString(imageBytes, android.util.Base64.NO_WRAP)
-                    Log.d("ARCoreDepth", "Base64 encoded: ${base64.length} chars")
-                    promise.resolve(base64)
-                } else {
-                    Log.e("ARCoreDepth", "yuv420ToJpeg returned null for ARCore image")
-                    promise.reject("CONVERSION_ERROR", "Failed to convert ARCore camera image - yuv420ToJpeg returned null")
-                }
-            } catch (e: NotYetAvailableException) {
-                promise.reject("NOT_AVAILABLE", "Camera frame not yet available. Please wait.")
-            }
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "getCameraFrame error", e)
-            promise.reject("ERROR", "ARCore getCameraFrame failed: ${e.message}")
-        }
-    }
-
-    private fun yuv420ToJpegSafe(image: Image): ByteArray? {
-        return try {
-            yuv420ToJpeg(image)
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "YUV conversion failed, trying alternative method", e)
-            try {
-                yuv420ToJpegAlternative(image)
-            } catch (e2: Exception) {
-                Log.e("ARCoreDepth", "Alternative conversion also failed", e2)
-                null
+                bitmap.recycle()
+                detectBusy.set(false)
             }
         }
     }
 
-    private fun yuv420ToJpegAlternative(image: Image): ByteArray? {
-        try {
-            Log.d("ARCoreDepth", "Using alternative YUV conversion")
-            
-            val width = image.width
-            val height = image.height
-            val planes = image.planes
-            
-            // Create NV21 array
-            val nv21Size = width * height * 3 / 2
-            val nv21 = ByteArray(nv21Size)
-            
-            // Copy Y plane safely
-            val yPlane = planes[0]
-            val yBuffer = yPlane.buffer.duplicate()
-            yBuffer.rewind()
-            val yRowStride = yPlane.rowStride
-            val yPixelStride = yPlane.pixelStride
-            
-            var pos = 0
-            for (row in 0 until height) {
-                for (col in 0 until width) {
-                    val index = row * yRowStride + col * yPixelStride
-                    if (index < yBuffer.limit() && pos < nv21.size) {
-                        nv21[pos++] = yBuffer.get(index)
-                    }
-                }
-            }
-            
-            // Copy UV planes safely
-            val uPlane = planes[1]
-            val vPlane = planes[2]
-            val uBuffer = uPlane.buffer.duplicate()
-            val vBuffer = vPlane.buffer.duplicate()
-            uBuffer.rewind()
-            vBuffer.rewind()
-            
-            val uvRowStride = uPlane.rowStride
-            val uvPixelStride = uPlane.pixelStride
-            val uvWidth = width / 2
-            val uvHeight = height / 2
-            
-            for (row in 0 until uvHeight) {
-                for (col in 0 until uvWidth) {
-                    val uvIndex = row * uvRowStride + col * uvPixelStride
-                    if (uvIndex < vBuffer.limit() && uvIndex < uBuffer.limit() && pos + 1 < nv21.size) {
-                        nv21[pos++] = vBuffer.get(uvIndex)
-                        nv21[pos++] = uBuffer.get(uvIndex)
-                    }
-                }
-            }
-            
-            // Convert to JPEG
-            val yuvImage = YuvImage(nv21, ImageFormat.NV21, width, height, null)
-            val outputStream = ByteArrayOutputStream()
-            yuvImage.compressToJpeg(Rect(0, 0, width, height), 85, outputStream)
-            
-            return outputStream.toByteArray()
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "Alternative YUV conversion error", e)
-            return null
-        }
-    }
+    // ---------------------------------------------------------------- events
 
-    private fun yuv420ToJpeg(image: Image): ByteArray? {
-        try {
-            Log.d("ARCoreDepth", "Converting YUV420 to JPEG: ${image.width}x${image.height}, format=${image.format}")
-            
-            val planes = image.planes
-            if (planes.size < 3) {
-                Log.e("ARCoreDepth", "Invalid plane count: ${planes.size}")
-                return null
-            }
-            
-            val yPlane = planes[0]
-            val uPlane = planes[1]
-            val vPlane = planes[2]
-            
-            val yBuffer: ByteBuffer = yPlane.buffer
-            val uBuffer: ByteBuffer = uPlane.buffer
-            val vBuffer: ByteBuffer = vPlane.buffer
-            
-            // Reset buffer positions
-            yBuffer.rewind()
-            uBuffer.rewind()
-            vBuffer.rewind()
-            
-            val ySize = yBuffer.remaining()
-            val uSize = uBuffer.remaining()
-            val vSize = vBuffer.remaining()
-            
-            Log.d("ARCoreDepth", "Buffer sizes - Y: $ySize, U: $uSize, V: $vSize")
-            
-            val nv21 = ByteArray(ySize + (image.width * image.height / 2))
-            
-            // Copy Y plane
-            yBuffer.get(nv21, 0, ySize)
-            
-            // Convert UV to NV21 format (VU interleaved)
-            val uvPixelStride: Int = uPlane.pixelStride
-            val uvRowStride: Int = uPlane.rowStride
-            
-            Log.d("ARCoreDepth", "UV pixel stride: $uvPixelStride, row stride: $uvRowStride")
-            
-            if (uvPixelStride == 1) {
-                // Already tightly packed - copy directly but swap U and V
-                val uvStart = ySize
-                val uvLen = image.width * image.height / 4
-                
-                // Interleave V and U
-                for (i in 0 until uvLen) {
-                    nv21[uvStart + i * 2] = vBuffer.get(i)
-                    nv21[uvStart + i * 2 + 1] = uBuffer.get(i)
-                }
-            } else if (uvPixelStride == 2) {
-                // Semi-planar format - already interleaved, just need to copy
-                val uvStart = ySize
-                var pos = uvStart
-                
-                for (row in 0 until image.height / 2) {
-                    for (col in 0 until image.width / 2) {
-                        val uvIndex = row * uvRowStride + col * uvPixelStride
-                        if (pos + 1 < nv21.size && uvIndex < vSize && uvIndex < uSize) {
-                            nv21[pos++] = vBuffer.get(uvIndex)
-                            nv21[pos++] = uBuffer.get(uvIndex)
-                        }
-                    }
-                }
-            } else {
-                Log.w("ARCoreDepth", "Unusual UV pixel stride: $uvPixelStride, attempting conversion")
-                // General case - sample based on stride
-                val uvStart = ySize
-                var pos = uvStart
-                
-                for (row in 0 until image.height / 2) {
-                    for (col in 0 until image.width / 2) {
-                        val uvIndex = row * uvRowStride + col * uvPixelStride
-                        if (pos + 1 < nv21.size && uvIndex < vSize && uvIndex < uSize) {
-                            nv21[pos++] = vBuffer.get(uvIndex)
-                            nv21[pos++] = uBuffer.get(uvIndex)
-                        }
-                    }
-                }
-            }
-            
-            Log.d("ARCoreDepth", "NV21 array created: ${nv21.size} bytes")
-            
-            // Convert NV21 to JPEG
-            val yuvImage = YuvImage(
-                nv21,
-                ImageFormat.NV21,
-                image.width,
-                image.height,
-                null
-            )
-            
-            val outputStream = ByteArrayOutputStream()
-            val compressed = yuvImage.compressToJpeg(
-                Rect(0, 0, image.width, image.height),
-                90, // Simple quality
-                outputStream
-            )
-            
-            if (!compressed) {
-                Log.e("ARCoreDepth", "JPEG compression failed")
-                return null
-            }
-            
-            val result = outputStream.toByteArray()
-            Log.d("ARCoreDepth", "JPEG created: ${result.size} bytes")
-            return result
-            
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "YUV to JPEG conversion error", e)
-            e.printStackTrace()
-            return null
-        }
-    }
-
-    private fun rotateJpeg(jpegData: ByteArray, degrees: Int): ByteArray {
-        return try {
-            // Decode JPEG to Bitmap
-            val bitmap = BitmapFactory.decodeByteArray(jpegData, 0, jpegData.size)
-            
-            // Create rotation matrix
-            val matrix = android.graphics.Matrix()
-            matrix.postRotate(degrees.toFloat())
-            
-            // Rotate bitmap
-            val rotatedBitmap = Bitmap.createBitmap(
-                bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true
-            )
-            
-            // Encode back to JPEG
-            val outputStream = ByteArrayOutputStream()
-            rotatedBitmap.compress(Bitmap.CompressFormat.JPEG, 90, outputStream)
-            val rotatedBytes = outputStream.toByteArray()
-            
-            // Clean up
-            bitmap.recycle()
-            rotatedBitmap.recycle()
-            
-            Log.d("ARCoreDepth", "Rotated image ${degrees}°: ${bitmap.width}x${bitmap.height} -> ${rotatedBitmap.width}x${rotatedBitmap.height}")
-            rotatedBytes
-        } catch (e: Exception) {
-            Log.e("ARCoreDepth", "Failed to rotate image", e)
-            jpegData // Return original on error
-        }
-    }
-
-    private fun emitDepth(distanceMeters: Double, nearestMeters: Double, mode: String) {
-        val now = System.currentTimeMillis()
-        if (now - lastEmitMs < minEmitIntervalMs) return
+    private fun emitDepth(distance: Double, nearest: Double) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastEmitMs < MIN_EMIT_INTERVAL_MS) return
         lastEmitMs = now
         val map = Arguments.createMap()
-        map.putDouble("distanceMeters", distanceMeters)
-        if (nearestMeters > 0) map.putDouble("nearestMeters", nearestMeters)
-        val near = (nearestMeters > 0 && nearestMeters <= nearThresholdMeters) || (distanceMeters > 0 && distanceMeters <= nearThresholdMeters)
-        val urgent = (nearestMeters > 0 && nearestMeters <= urgentThresholdMeters) || (distanceMeters > 0 && distanceMeters <= urgentThresholdMeters)
-        map.putBoolean("near", near)
-        map.putBoolean("urgent", urgent)
-        map.putString("mode", mode)
+        map.putDouble("distanceMeters", distance)
+        if (nearest > 0) map.putDouble("nearestMeters", nearest)
+        map.putString("mode", mode.label)
+        sendEvent("DepthUpdate", map)
+    }
+
+    private fun emitObjects(objects: List<DetectedObject>) {
+        val array = Arguments.createArray()
+        for (o in objects) {
+            val d = o.detection
+            array.pushMap(Arguments.createMap().apply {
+                putString("label", d.label)
+                putDouble("confidence", d.confidence.toDouble())
+                putDouble("distanceMeters", o.meters)
+                putDouble("left", d.left.toDouble())
+                putDouble("top", d.top.toDouble())
+                putDouble("right", d.right.toDouble())
+                putDouble("bottom", d.bottom.toDouble())
+            })
+        }
+        val map = Arguments.createMap()
+        map.putArray("objects", array)
+        YoloPostProcessor.selectAhead(objects)?.let { ahead ->
+            map.putString("aheadLabel", ahead.detection.label)
+            map.putDouble("aheadConfidence", ahead.detection.confidence.toDouble())
+            if (ahead.meters > 0) map.putDouble("aheadDistanceMeters", ahead.meters)
+        }
+        sendEvent("ObjectsDetected", map)
+    }
+
+    private fun sendEvent(name: String, params: WritableMap) {
         try {
             reactApplicationContext
                 .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-                .emit("DepthUpdate", map)
+                .emit(name, params)
         } catch (e: Exception) {
-            Log.e("ARCoreDepth", "Emit error", e)
+            Log.e(TAG, "Emit $name failed", e)
         }
+    }
+
+    // ---------------------------------------------------------------- teardown
+
+    private fun teardown() {
+        handler?.removeCallbacksAndMessages(null)
+        releaseArCore()
+        try {
+            captureSession?.close()
+            cameraDevice?.close()
+            imageReader?.close()
+        } catch (e: Exception) {
+            Log.w(TAG, "Camera2 close failed", e)
+        }
+        captureSession = null
+        cameraDevice = null
+        imageReader = null
+        lastJpeg = null
+        depthSnapshot = null
+        depthFilter.reset()
+        focusEma.reset()
+        centerMeters = -1.0
+        mode = Mode.NONE
+    }
+
+    /** A 1x1 pbuffer EGL context holding one external texture, so ARCore has somewhere to write. */
+    private class OffscreenGl {
+        private var display: EGLDisplay = EGL14.EGL_NO_DISPLAY
+        private var context: EGLContext = EGL14.EGL_NO_CONTEXT
+        private var surface: EGLSurface = EGL14.EGL_NO_SURFACE
+        var textureId = 0
+            private set
+
+        fun init() {
+            display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            val version = IntArray(2)
+            check(EGL14.eglInitialize(display, version, 0, version, 1)) { "eglInitialize failed" }
+
+            val configAttribs = intArrayOf(
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT,
+                EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_NONE,
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val count = IntArray(1)
+            check(EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, count, 0) && count[0] > 0) {
+                "no EGL config"
+            }
+            val config = configs[0]
+
+            context = EGL14.eglCreateContext(
+                display, config, EGL14.EGL_NO_CONTEXT,
+                intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0,
+            )
+            surface = EGL14.eglCreatePbufferSurface(
+                display, config,
+                intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0,
+            )
+            check(EGL14.eglMakeCurrent(display, surface, surface, context)) { "eglMakeCurrent failed" }
+
+            val ids = IntArray(1)
+            GLES20.glGenTextures(1, ids, 0)
+            textureId = ids[0]
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_NEAREST)
+            GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_NEAREST)
+        }
+
+        fun release() {
+            if (display != EGL14.EGL_NO_DISPLAY) {
+                EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                if (surface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(display, surface)
+                if (context != EGL14.EGL_NO_CONTEXT) EGL14.eglDestroyContext(display, context)
+                EGL14.eglTerminate(display)
+            }
+            display = EGL14.EGL_NO_DISPLAY
+            context = EGL14.EGL_NO_CONTEXT
+            surface = EGL14.EGL_NO_SURFACE
+        }
+    }
+
+    companion object {
+        private const val TAG = "NavEcho"
+        private const val DEPTH_INTERVAL_MS = 50L          // 20 Hz
+        private const val MIN_EMIT_INTERVAL_MS = 50L
+        private const val DETECT_INTERVAL_MS = 300L        // about 3 detections a second
+        private const val NO_DEPTH_TIMEOUT_MS = 5000L
+        private const val MAX_DETECT_FAILURES = 3
     }
 }
